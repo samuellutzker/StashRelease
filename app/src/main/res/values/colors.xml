@@ -26,4 +26,10 @@
     <color name="typeApk">#558B2F</color>
     <color name="typeContact">#00695C</color>
     <color name="typeOther">#546E7A</color>
+
+    <!-- Sync status indicator (toolbar sync icon tint) -->
+    <color name="syncConnected">#4CAF50</color>
+    <color name="syncConnecting">#FFC107</color>
+    <color name="syncDisconnected">#F44336</color>
+    <color name="syncDisabled">#9E9E9E</color>
 </resources>

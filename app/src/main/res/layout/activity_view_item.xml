@@ -118,6 +118,46 @@
                         android:src="@android:drawable/ic_media_play"
                         android:alpha="0.85" />
 
+                    <ImageButton
+                        android:id="@+id/btnVideoFullscreen"
+                        android:layout_width="40dp"
+                        android:layout_height="40dp"
+                        android:layout_gravity="bottom|end"
+                        android:layout_margin="8dp"
+                        android:src="@android:drawable/ic_menu_crop"
+                        android:background="#66000000"
+                        android:contentDescription="Fullscreen"
+                        android:visibility="gone" />
+
+                </FrameLayout>
+
+                <!-- Video preview thumbnail for recognized stream links; tap to play fullscreen -->
+                <FrameLayout
+                    android:id="@+id/embedContainer"
+                    android:layout_width="match_parent"
+                    android:layout_height="200dp"
+                    android:layout_marginBottom="12dp"
+                    android:background="@android:color/black"
+                    android:foreground="?attr/selectableItemBackground"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:visibility="gone">
+
+                    <ImageView
+                        android:id="@+id/ivEmbedThumb"
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:scaleType="centerCrop"
+                        android:contentDescription="Video thumbnail" />
+
+                    <ImageView
+                        android:id="@+id/ivEmbedPlay"
+                        android:layout_width="64dp"
+                        android:layout_height="64dp"
+                        android:layout_gravity="center"
+                        android:src="@android:drawable/ic_media_play"
+                        android:alpha="0.9" />
+
                 </FrameLayout>
 
                 <!-- Card with content -->
@@ -284,6 +324,31 @@
                     android:textColor="@color/colorOnPrimary"
                     app:cornerRadius="26dp" />
 
+                <!-- Media download button (stream links: server download / pull to device) -->
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnMedia"
+                    android:layout_width="match_parent"
+                    android:layout_height="52dp"
+                    android:layout_marginTop="8dp"
+                    android:text="Download…"
+                    app:backgroundTint="@color/colorPrimary"
+                    android:textColor="@color/colorOnPrimary"
+                    app:cornerRadius="26dp"
+                    android:visibility="gone" />
+
+                <!-- Copy link button (links only) -->
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnCopyLink"
+                    style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="52dp"
+                    android:layout_marginTop="8dp"
+                    android:text="Copy Link"
+                    android:textColor="@color/colorPrimary"
+                    app:strokeColor="@color/colorPrimary"
+                    app:cornerRadius="26dp"
+                    android:visibility="gone" />
+
                 <!-- Share button -->
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/btnShare"
@@ -339,6 +404,34 @@
             android:layout_margin="8dp"
             android:src="@drawable/ic_close"
             android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="Close" />
+
+    </FrameLayout>
+
+    <!-- Fullscreen video overlay: the inline VideoView is reparented in here while fullscreen.
+         clickable/focusable so it consumes touches instead of passing them to the buttons beneath. -->
+    <FrameLayout
+        android:id="@+id/videoFsOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@android:color/black"
+        android:clickable="true"
+        android:focusable="true"
+        android:visibility="gone">
+
+        <FrameLayout
+            android:id="@+id/videoFsHost"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent" />
+
+        <ImageButton
+            android:id="@+id/btnCloseVideoFs"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:layout_gravity="top|end"
+            android:layout_margin="8dp"
+            android:src="@drawable/ic_close"
+            android:background="#66000000"
             android:contentDescription="Close" />
 
     </FrameLayout>

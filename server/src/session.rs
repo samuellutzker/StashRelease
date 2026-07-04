@@ -25,17 +25,92 @@ pub fn is_valid_uuid(id: &str) -> bool {
     Uuid::parse_str(id).is_ok()
 }
 
+/// Accept only http(s) urls for server-side media fetches, so a client can't coerce yt-dlp into
+/// reading a local file path or an unexpected scheme.
+pub fn is_http_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
 pub type Tx = mpsc::UnboundedSender<Message>;
 
 pub struct ClientRegistry {
     clients: Mutex<HashMap<Uuid, Tx>>,
+    /// Item ids with a server-side media fetch (yt-dlp) currently in flight, mapped to the spawned
+    /// task's abort handle (None during the tiny window between reserving the id and storing the
+    /// handle). Shared across all sessions so the state can be broadcast, resent on connect,
+    /// deduplicated, and aborted (e.g. when the item is deleted mid-fetch).
+    active_fetches: Mutex<HashMap<String, Option<tokio::task::AbortHandle>>>,
 }
 
 impl ClientRegistry {
     pub fn new() -> Self {
         Self {
             clients: Mutex::new(HashMap::new()),
+            active_fetches: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Reserve a media fetch for `id`. Returns true if newly reserved; false if one is already in
+    /// flight (so the caller should skip starting a duplicate).
+    pub fn begin_fetch(&self, id: &str) -> bool {
+        let mut f = self
+            .active_fetches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if f.contains_key(id) {
+            false
+        } else {
+            f.insert(id.to_string(), None);
+            true
+        }
+    }
+
+    /// Attach the spawned fetch task's abort handle (only if the reservation still exists — a delete
+    /// may have removed it in the meantime).
+    pub fn set_fetch_handle(&self, id: &str, handle: tokio::task::AbortHandle) {
+        let mut f = self
+            .active_fetches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = f.get_mut(id) {
+            *slot = Some(handle);
+        }
+    }
+
+    pub fn end_fetch(&self, id: &str) {
+        self.active_fetches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+    }
+
+    /// Abort an in-flight fetch (kills its yt-dlp/ffmpeg via kill_on_drop) and forget it. Returns
+    /// true if a fetch was in flight for `id`.
+    pub fn abort_fetch(&self, id: &str) -> bool {
+        match self
+            .active_fetches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id)
+        {
+            Some(handle) => {
+                if let Some(h) = handle {
+                    h.abort();
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Snapshot of the ids currently being fetched (for the on-connect MediaFetching message).
+    pub fn active_fetches(&self) -> Vec<String> {
+        self.active_fetches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect()
     }
 
     pub fn register(&self, id: Uuid, tx: Tx) {
@@ -79,6 +154,25 @@ impl ClientRegistry {
         for tx in clients.values() {
             let _ = tx.send(Message::Text(text.clone().into()));
         }
+    }
+}
+
+/// RAII guard for an in-flight media fetch: on ANY task exit (normal completion, early return, or
+/// panic/abort) it clears the `active_fetches` reservation and broadcasts `MediaFetchEnded`. Without
+/// it, a panic between `begin_fetch` and the explicit `end_fetch` would leave the id reserved
+/// forever — `begin_fetch` would then reject every future fetch and every client would see it stuck
+/// "downloading" (CON-6).
+struct FetchGuard {
+    registry: Arc<ClientRegistry>,
+    id: String,
+}
+
+impl Drop for FetchGuard {
+    fn drop(&mut self) {
+        self.registry.end_fetch(&self.id);
+        self.registry.broadcast_all(&ServerMsg::MediaFetchEnded {
+            id: self.id.clone(),
+        });
     }
 }
 
@@ -202,6 +296,16 @@ pub async fn run<S>(
         }
     }
 
+    // Tell the freshly-connected client which items are mid-fetch, so it shows the in-progress
+    // "downloading" state (survives app restart; a second client sees it too). Always sent — an
+    // empty list clears any stale in-flight state the client held from before a reconnect.
+    send_msg(
+        &tx,
+        &ServerMsg::MediaFetching {
+            ids: registry.active_fetches(),
+        },
+    );
+
     let client_id = Uuid::new_v4();
     registry.register(client_id, tx.clone());
 
@@ -288,13 +392,41 @@ pub async fn run<S>(
                             );
                             continue 'msg;
                         }
-                        let _ = db.delete_item(&id);
+                        // `changed` is false when this id was already tombstoned with no live row —
+                        // a re-delivered/echoed delete. We still run the (idempotent) local cleanup
+                        // below, but must NOT re-forward to the mirror or re-broadcast, or a two-way
+                        // mirror would ping-pong the delete forever (see db::delete_item).
+                        let changed = match db.delete_item(&id) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                warn!("[{addr}] delete error for {id}: {e}");
+                                true // best-effort: still clean up and notify
+                            }
+                        };
+                        // Abort an in-flight media fetch for this item so we don't waste the box
+                        // downloading/merging a video nobody will keep. kill_on_drop reaps yt-dlp;
+                        // the aborted task won't run its own cleanup, so we do it here.
+                        if registry.abort_fetch(&id) {
+                            registry.broadcast_all(&ServerMsg::MediaFetchEnded { id: id.clone() });
+                            let workdir = PathBuf::from(data_dir.as_str()).join("media_work");
+                            let id_clone = id.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                crate::media::cleanup_workdir(&workdir, &id_clone)
+                            })
+                            .await;
+                            info!("[{addr}] aborted in-flight media fetch for {id}");
+                        }
                         let path = PathBuf::from(data_dir.as_str()).join("files").join(&id);
                         let removed = tokio::fs::remove_file(&path).await.is_ok();
                         upload_registry.cleanup(&id);
-                        info!("[{addr}] item deleted: {id} (file_removed={removed})");
-                        let _ = mirror_tx.send(crate::mirror::MirrorEvent::ItemDeleted(id.clone()));
-                        registry.broadcast_except(&client_id, &ServerMsg::ItemDeleted { id });
+                        if changed {
+                            info!("[{addr}] item deleted: {id} (file_removed={removed})");
+                            let _ =
+                                mirror_tx.send(crate::mirror::MirrorEvent::ItemDeleted(id.clone()));
+                            registry.broadcast_except(&client_id, &ServerMsg::ItemDeleted { id });
+                        } else {
+                            info!("[{addr}] delete no-op, already tombstoned: {id}");
+                        }
                     }
                     Ok(ClientMsg::QueryUploadState { id, total }) => {
                         if !is_valid_uuid(&id) {
@@ -426,6 +558,23 @@ pub async fn run<S>(
                             );
                             continue 'msg;
                         }
+                        // Cap the encoded chunk so a single frame can't force a large decode
+                        // allocation (tungstenite's 64 MB message limit is otherwise the only guard).
+                        // A valid 256 KiB chunk base64-encodes to ~350 KiB; CHUNK_SIZE*2 is a
+                        // generous ceiling that still rejects abusive frames.
+                        if chunk.len() as u64 > crate::constants::CHUNK_SIZE * 2 {
+                            warn!(
+                                "[{addr}] oversized chunk {index}/{total} for {id} ({} bytes)",
+                                chunk.len()
+                            );
+                            send_msg(
+                                &tx,
+                                &ServerMsg::Error {
+                                    message: "chunk too large".to_string(),
+                                },
+                            );
+                            continue 'msg;
+                        }
                         let data = match base64::Engine::decode(
                             &base64::engine::general_purpose::STANDARD,
                             &chunk,
@@ -481,7 +630,9 @@ pub async fn run<S>(
                                 }
                             }
 
-                            let _ = db.set_has_file(&id, true);
+                            if let Err(e) = db.set_has_file(&id, true) {
+                                error!("[{addr}] set_has_file failed for {id}: {e} — file is on disk but flagged absent, client may re-upload");
+                            }
                             let _ = mirror_tx
                                 .send(crate::mirror::MirrorEvent::FileAvailable(id.clone()));
                             if let Ok(Some(item)) = db.get_item(&id) {
@@ -492,6 +643,196 @@ pub async fn run<S>(
                             send_msg(&tx, &ServerMsg::FileTransferComplete { id: id.clone() });
                             info!("[{addr}] stored + verified file {id} → {}", dest.display());
                         }
+                    }
+                    Ok(ClientMsg::ListFormats { id, url }) => {
+                        if !is_valid_uuid(&id) {
+                            continue 'msg;
+                        }
+                        // yt-dlp/ffmpeg are optional deps — tell the client cleanly if absent.
+                        if let Err(message) = crate::media::availability() {
+                            send_msg(&tx, &ServerMsg::MediaError { id, message });
+                            continue 'msg;
+                        }
+                        if !is_http_url(&url) {
+                            send_msg(
+                                &tx,
+                                &ServerMsg::MediaError {
+                                    id,
+                                    message: "invalid url".into(),
+                                },
+                            );
+                            continue 'msg;
+                        }
+                        if !crate::media::url_target_is_public(&url).await {
+                            send_msg(
+                                &tx,
+                                &ServerMsg::MediaError {
+                                    id,
+                                    message: "refusing to fetch a private or loopback address"
+                                        .into(),
+                                },
+                            );
+                            continue 'msg;
+                        }
+                        let tx2 = tx.clone();
+                        tokio::spawn(async move {
+                            match crate::media::list_formats(&url).await {
+                                Ok(formats) => {
+                                    send_msg(&tx2, &ServerMsg::MediaFormats { id, formats })
+                                }
+                                Err(message) => {
+                                    send_msg(&tx2, &ServerMsg::MediaError { id, message })
+                                }
+                            }
+                        });
+                    }
+                    Ok(ClientMsg::FetchMedia {
+                        id,
+                        url,
+                        height,
+                        audio_only,
+                        format_id,
+                    }) => {
+                        if !is_valid_uuid(&id) {
+                            send_msg(
+                                &tx,
+                                &ServerMsg::Error {
+                                    message: "invalid id".into(),
+                                },
+                            );
+                            continue 'msg;
+                        }
+                        // yt-dlp/ffmpeg are optional deps — tell the client cleanly if absent.
+                        if let Err(message) = crate::media::availability() {
+                            send_msg(&tx, &ServerMsg::MediaError { id, message });
+                            continue 'msg;
+                        }
+                        if !is_http_url(&url) {
+                            send_msg(
+                                &tx,
+                                &ServerMsg::MediaError {
+                                    id,
+                                    message: "invalid url".into(),
+                                },
+                            );
+                            continue 'msg;
+                        }
+                        if !crate::media::url_target_is_public(&url).await {
+                            send_msg(
+                                &tx,
+                                &ServerMsg::MediaError {
+                                    id,
+                                    message: "refusing to fetch a private or loopback address"
+                                        .into(),
+                                },
+                            );
+                            continue 'msg;
+                        }
+                        // Only attach media to a link the server actually knows about.
+                        if !matches!(db.get_item(&id), Ok(Some(it)) if it.item_type == "link") {
+                            send_msg(
+                                &tx,
+                                &ServerMsg::MediaError {
+                                    id,
+                                    message: "unknown or non-link item".into(),
+                                },
+                            );
+                            continue 'msg;
+                        }
+                        // Dedup: if a fetch for this item is already running, don't start another (that
+                        // is what broke the yt-dlp pipeline when two downloads raced). The client still
+                        // sees the in-progress state from the earlier MediaFetchStarted broadcast.
+                        if !registry.begin_fetch(&id) {
+                            info!("[{addr}] media fetch already in progress for {id}, ignoring duplicate");
+                            send_msg(&tx, &ServerMsg::MediaFetchStarted { id });
+                            continue 'msg;
+                        }
+                        info!("[{addr}] media fetch begins for {id}: audio_only={audio_only} height={height:?} format_id={format_id:?}");
+                        registry.broadcast_all(&ServerMsg::MediaFetchStarted { id: id.clone() });
+                        let tx2 = tx.clone();
+                        let db2 = Arc::clone(&db);
+                        let data_dir2 = Arc::clone(&data_dir);
+                        let registry2 = Arc::clone(&registry);
+                        let mirror_tx2 = mirror_tx.clone();
+                        let fetch_id = id.clone();
+                        let handle = tokio::spawn(async move {
+                            // Guard clears the reservation + broadcasts MediaFetchEnded on ANY exit
+                            // (success, early return, or panic/abort), so the slot can't leak (CON-6).
+                            let _fetch_guard = FetchGuard {
+                                registry: Arc::clone(&registry2),
+                                id: id.clone(),
+                            };
+                            let workdir = PathBuf::from(data_dir2.as_str()).join("media_work");
+                            let result = crate::media::fetch(
+                                &id,
+                                &url,
+                                height,
+                                audio_only,
+                                format_id.as_deref(),
+                                &workdir,
+                            )
+                            .await;
+                            match result {
+                                Ok((path, mime)) => {
+                                    // The item may have been deleted while the fetch ran — a delete
+                                    // arriving before the abort handle was registered can't cancel
+                                    // this task. Don't finalize media for a gone item: that would
+                                    // orphan the file and resurrect it on other clients via
+                                    // MediaReady (CON-2).
+                                    if !matches!(db2.get_item(&id), Ok(Some(it)) if it.item_type == "link")
+                                    {
+                                        let _ = tokio::fs::remove_file(&path).await;
+                                        info!("[{addr}] media fetch for {id} finished but the item is gone — discarding");
+                                        return;
+                                    }
+                                    let dest =
+                                        PathBuf::from(data_dir2.as_str()).join("files").join(&id);
+                                    // rename fails across filesystems (yt-dlp may have expanded ~ to a
+                                    // different mount than data_dir) — fall back to copy + remove.
+                                    if tokio::fs::rename(&path, &dest).await.is_err() {
+                                        let copied = tokio::fs::copy(&path, &dest).await;
+                                        let _ = tokio::fs::remove_file(&path).await;
+                                        if let Err(e) = copied {
+                                            error!("[{addr}] media finalize error for {id}: {e}");
+                                            send_msg(
+                                                &tx2,
+                                                &ServerMsg::MediaError {
+                                                    id,
+                                                    message: format!("failed to store media: {e}"),
+                                                },
+                                            );
+                                            return;
+                                        }
+                                    }
+                                    let size = tokio::fs::metadata(&dest)
+                                        .await
+                                        .map(|m| m.len())
+                                        .unwrap_or(0);
+                                    let _ = db2.set_mime_type(&id, &mime);
+                                    if let Err(e) = db2.set_has_file(&id, true) {
+                                        error!("[{addr}] set_has_file failed for fetched media {id}: {e}");
+                                    }
+                                    let _ = mirror_tx2.send(
+                                        crate::mirror::MirrorEvent::FileAvailable(id.clone()),
+                                    );
+                                    info!("[{addr}] media stored for {id}: {size} bytes ({mime})");
+                                    // broadcast_all (not except): the requester also needs to flip to the
+                                    // "media on server" state, and other clients update has_file + mime.
+                                    registry2.broadcast_all(&ServerMsg::MediaReady {
+                                        id,
+                                        mime_type: mime,
+                                        size,
+                                    });
+                                }
+                                Err(message) => {
+                                    warn!("[{addr}] media fetch failed for {id}: {message}");
+                                    send_msg(&tx2, &ServerMsg::MediaError { id, message });
+                                }
+                            }
+                        });
+                        // Store the abort handle so a delete can cancel the fetch (kill_on_drop then
+                        // reaps yt-dlp/ffmpeg).
+                        registry.set_fetch_handle(&fetch_id, handle.abort_handle());
                     }
                     Ok(ClientMsg::Auth { .. }) => {}
                     Err(e) => warn!("[{addr}] parse error: {e}: {text}"),

@@ -208,7 +208,6 @@ async fn run_session(
     // ── Bidirectional initial sync ───────────────────────────────────────────────
 
     // Merge remote items into local DB; broadcast newly arrived ones to local clients.
-    let mut to_download: Vec<String> = vec![];
     // Remote items that we've tombstoned locally: tell the peer to delete them too, so the
     // deletion propagates instead of the peer endlessly re-advertising the item.
     let mut deletes_for_peer: Vec<String> = vec![];
@@ -227,34 +226,16 @@ async fn run_session(
             }
             Err(e) => warn!("[mirror] upsert error: {e}"),
         }
-        // Queue file download if remote has it and we don't.
-        if item.has_file {
-            let path = PathBuf::from(data_dir.as_str())
-                .join("files")
-                .join(&item.id);
-            if !path.exists() {
-                to_download.push(item.id.clone());
-            }
-        }
     }
 
     // Send our full SyncMeta so the remote can import anything we have that it doesn't.
     let local_items = db.list_items().unwrap_or_default();
-    let _remote_ids: std::collections::HashSet<&str> =
-        remote_items.iter().map(|i| i.id.as_str()).collect();
 
-    // Build list of files to upload: items the remote doesn't have or has without the file.
-    let remote_file_ids: std::collections::HashSet<&str> = remote_items
-        .iter()
-        .filter(|i| i.has_file)
-        .map(|i| i.id.as_str())
-        .collect();
-
-    let to_upload: Vec<String> = local_items
-        .iter()
-        .filter(|i| i.has_file && !remote_file_ids.contains(i.id.as_str()))
-        .map(|i| i.id.clone())
-        .collect();
+    // Plan the bidirectional file sync: pull the peer's files we lack, push ours it lacks.
+    let files_base = PathBuf::from(data_dir.as_str()).join("files");
+    let (to_download, to_upload) = plan_file_sync(&remote_items, &local_items, |id| {
+        files_base.join(id).exists()
+    });
 
     // Advertise has_file=false: the peer must only mark a file present once it has actually
     // received and verified it (which happens via the uploads below). Otherwise a peer client
@@ -408,14 +389,31 @@ async fn run_session(
                                 }
                             }
                             Ok(ServerMsg::ItemDeleted { id }) => {
-                                let _ = db.delete_item(&id);
-                                let path = PathBuf::from(data_dir.as_str()).join("files").join(&id);
-                                let _ = tokio::fs::remove_file(&path).await;
+                                // Peer ids are trusted-but-verify: guard the path before any fs use.
+                                if !crate::session::is_valid_uuid(&id) {
+                                    warn!("[mirror] rejecting ItemDeleted with invalid id");
+                                    continue;
+                                }
+                                let changed = db.delete_item(&id).unwrap_or(true);
+                                let base = PathBuf::from(data_dir.as_str());
+                                let _ = tokio::fs::remove_file(base.join("files").join(&id)).await;
+                                // Also drop any half-assembled mirror download for this id.
+                                let _ = tokio::fs::remove_file(
+                                    base.join("uploads").join(format!("{id}.mirror.part")),
+                                )
+                                .await;
                                 requested.remove(&id);
                                 incoming.remove(&id);
-                                registry.broadcast_all(&ServerMsg::ItemDeleted { id });
+                                // Only re-broadcast on a real transition (see db::delete_item) so an
+                                // echoed delete doesn't spam our direct clients.
+                                if changed {
+                                    registry.broadcast_all(&ServerMsg::ItemDeleted { id });
+                                }
                             }
                             Ok(ServerMsg::FileChunk { id, chunk, index, total }) => {
+                                if !crate::session::is_valid_uuid(&id) {
+                                    continue;
+                                }
                                 if let Ok(data) = base64::engine::general_purpose::STANDARD.decode(&chunk) {
                                     let part = PathBuf::from(data_dir.as_str())
                                         .join("uploads").join(format!("{id}.mirror.part"));
@@ -435,6 +433,9 @@ async fn run_session(
                                 }
                             }
                             Ok(ServerMsg::FileTransferComplete { id }) => {
+                                if !crate::session::is_valid_uuid(&id) {
+                                    continue;
+                                }
                                 incoming.remove(&id);
                                 requested.remove(&id);
                                 let part = PathBuf::from(data_dir.as_str())
@@ -461,7 +462,9 @@ async fn run_session(
                                                 continue;
                                             }
                                         }
-                                        let _ = db.set_has_file(&id, true);
+                                        if let Err(e) = db.set_has_file(&id, true) {
+                                            error!("[mirror] set_has_file failed for {id}: {e}");
+                                        }
                                         if let Ok(Some(item)) = db.get_item(&id) {
                                             registry.broadcast_all(&ServerMsg::ItemAdded { item });
                                         }
@@ -499,8 +502,46 @@ async fn run_session(
         }
     }
 
+    // Clean up any half-assembled mirror downloads from interrupted transfers, so
+    // uploads/<id>.mirror.part files don't accumulate across reconnects on a flaky link.
+    for id in incoming.keys() {
+        let part = PathBuf::from(data_dir.as_str())
+            .join("uploads")
+            .join(format!("{id}.mirror.part"));
+        let _ = tokio::fs::remove_file(part).await;
+    }
+
     write_task.abort();
     info!("[mirror] session ended");
+}
+
+/// Plan the initial file sync between us and the peer. Pure (no I/O, no DB) so it can be unit-tested:
+///  - **download**: every remote item that has a file whose bytes we don't already hold locally
+///    (`has_local_bytes(id)` reports on-disk presence);
+///  - **upload**: every local item that has a file the peer doesn't already have the bytes for.
+///
+/// Returns `(to_download, to_upload)`.
+fn plan_file_sync(
+    remote_items: &[Item],
+    local_items: &[Item],
+    has_local_bytes: impl Fn(&str) -> bool,
+) -> (Vec<String>, Vec<String>) {
+    let to_download: Vec<String> = remote_items
+        .iter()
+        .filter(|i| i.has_file && !has_local_bytes(&i.id))
+        .map(|i| i.id.clone())
+        .collect();
+    let remote_file_ids: std::collections::HashSet<&str> = remote_items
+        .iter()
+        .filter(|i| i.has_file)
+        .map(|i| i.id.as_str())
+        .collect();
+    let to_upload: Vec<String> = local_items
+        .iter()
+        .filter(|i| i.has_file && !remote_file_ids.contains(i.id.as_str()))
+        .map(|i| i.id.clone())
+        .collect();
+    (to_download, to_upload)
 }
 
 async fn upload_file(
@@ -565,6 +606,46 @@ async fn upload_file(
 // ── H6 + L1: backoff + serialisation tests ───────────────────────────────────
 #[cfg(test)]
 mod tests {
+    use super::plan_file_sync;
+    use crate::protocol::Item;
+
+    fn item(id: &str, has_file: bool) -> Item {
+        Item {
+            id: id.to_string(),
+            title: String::new(),
+            content: String::new(),
+            item_type: "file".to_string(),
+            mime_type: String::new(),
+            is_pinned: false,
+            created_at: 0,
+            updated_at: 0,
+            has_file,
+            file_hash: String::new(),
+            thumbnail_b64: String::new(),
+        }
+    }
+
+    #[test]
+    fn plan_file_sync_pulls_missing_and_pushes_ours() {
+        let remote = vec![item("a", true), item("b", true), item("c", false)];
+        let local = vec![item("b", true), item("d", true), item("e", false)];
+        // We already hold the bytes for "b" on disk, but not "a".
+        let (to_download, to_upload) = plan_file_sync(&remote, &local, |id| id == "b");
+        // Download: remote has_file && bytes absent locally → "a" (b on disk, c has no file).
+        assert_eq!(to_download, vec!["a".to_string()]);
+        // Upload: local has_file && peer lacks the file → "d" (b already on peer, e has no file).
+        assert_eq!(to_upload, vec!["d".to_string()]);
+    }
+
+    #[test]
+    fn plan_file_sync_empty_when_nothing_to_move() {
+        let remote = vec![item("a", true)];
+        let local = vec![item("a", true)];
+        // Peer has "a"; we already have its bytes → nothing to pull or push.
+        let (dl, ul) = plan_file_sync(&remote, &local, |_| true);
+        assert!(dl.is_empty() && ul.is_empty());
+    }
+
     /// Replicate the backoff formula from run_loop so it can be tested in isolation.
     /// Formula (post-fix): `(2u64.pow(attempt.min(6))).min(60)`
     ///

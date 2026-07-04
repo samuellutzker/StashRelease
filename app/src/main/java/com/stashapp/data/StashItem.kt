@@ -36,5 +36,9 @@ data class StashItem(
     /** true once the server is confirmed to hold this item's file (upload acknowledged, file
      *  downloaded from the server, or a sync_meta/item_added reported has_file). Gates uploads so a
      *  file is sent exactly once, and drives the "pending upload" vs "synced" UI state. */
-    val serverHasFile: Boolean = false
+    val serverHasFile: Boolean = false,
+    /** For stream-link items (YouTube etc.): local path of the media the server fetched and the user
+     *  pulled to this device. Empty until pulled. `content` still holds the original URL — this is a
+     *  side attachment, so the item stays a link (keeps the embed + never auto-downloads). */
+    val mediaLocalPath: String = ""
 )

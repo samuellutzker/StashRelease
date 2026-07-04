@@ -18,11 +18,3 @@ pub async fn file_sha256(path: &Path) -> Option<String> {
     }
     Some(hex::encode(hasher.finalize()))
 }
-
-/// Compute the lowercase SHA-256 hex digest of an in-memory byte buffer.
-/// Used for files uploaded via the web UI, which are read fully into memory.
-pub fn bytes_sha256(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hex::encode(hasher.finalize())
-}

@@ -10,6 +10,9 @@ services:
       - stash-data:/data
     environment:
       - STASH_PASSWORD=changeme   # ← set your password here
+      # The image bundles ffmpeg + yt-dlp so the "download stream links" feature works out of the box.
+      # yt-dlp is refreshed on each start to keep up with YouTube; set this to 0 to skip (e.g. offline):
+      # - STASH_YTDLP_AUTOUPDATE=0
     restart: unless-stopped
 
 volumes:

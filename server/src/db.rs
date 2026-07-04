@@ -199,16 +199,51 @@ impl Database {
         }
     }
 
-    pub fn delete_item(&self, id: &str) -> Result<()> {
+    /// Delete an item, returning `true` only when this actually changed state — i.e. a live row was
+    /// removed, or the id had no tombstone yet. Returns `false` when the id was already tombstoned
+    /// with no live row (nothing to do).
+    ///
+    /// Callers use the return value to decide whether to forward/broadcast the delete. This is what
+    /// breaks the mirror delete loop: unlike upserts (which terminate via `Unchanged`), a re-delivered
+    /// delete used to unconditionally refresh the tombstone and re-broadcast, so in a bidirectional
+    /// mirror it would ping-pong forever and perpetually reset the tombstone-GC horizon. Now a
+    /// re-delivered delete of an already-tombstoned id is a no-op and is not re-forwarded.
+    pub fn delete_item(&self, id: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        // Write (or refresh) a tombstone so a later stale re-sync of this id can't resurrect it,
-        // then remove the live row. INSERT OR REPLACE advances deleted_at to "now" each time.
-        conn.execute(
-            "INSERT OR REPLACE INTO deleted_items (id, deleted_at) VALUES (?1, ?2)",
-            params![id, now_ms()],
-        )?;
-        conn.execute("DELETE FROM items WHERE id = ?1", params![id])?;
-        Ok(())
+        conn.execute("BEGIN", [])?;
+        let result = (|| -> Result<bool> {
+            let had_row = conn.execute("DELETE FROM items WHERE id = ?1", params![id])? > 0;
+            let had_tombstone = conn
+                .query_row(
+                    "SELECT 1 FROM deleted_items WHERE id = ?1",
+                    params![id],
+                    |_| Ok(()),
+                )
+                .is_ok();
+            if had_row || !had_tombstone {
+                // Real transition. Record (or refresh, only because a live row still existed) the
+                // tombstone so a later stale re-sync can't resurrect the item.
+                conn.execute(
+                    "INSERT OR REPLACE INTO deleted_items (id, deleted_at) VALUES (?1, ?2)",
+                    params![id, now_ms()],
+                )?;
+                Ok(true)
+            } else {
+                // Already tombstoned, no live row — do NOT refresh deleted_at (that would reset the
+                // GC horizon and, in a two-way mirror, keep the delete bouncing forever).
+                Ok(false)
+            }
+        })();
+        match result {
+            Ok(r) => {
+                conn.execute("COMMIT", [])?;
+                Ok(r)
+            }
+            Err(e) => {
+                let _ = conn.execute("ROLLBACK", []);
+                Err(e)
+            }
+        }
     }
 
     /// All tombstones as `(id, deleted_at)` pairs. The session replays these as
@@ -251,6 +286,17 @@ impl Database {
         conn.execute(
             "UPDATE items SET has_file = ?1 WHERE id = ?2",
             params![has_file as i64, id],
+        )?;
+        Ok(())
+    }
+
+    /// Set an item's mime type (used when server-fetched media is attached to a link item, so the
+    /// client knows whether to render a video or audio player). Does not touch updated_at.
+    pub fn set_mime_type(&self, id: &str, mime_type: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        conn.execute(
+            "UPDATE items SET mime_type = ?1 WHERE id = ?2",
+            params![mime_type, id],
         )?;
         Ok(())
     }
@@ -338,6 +384,46 @@ mod tests {
         assert_eq!(r, UpsertResult::Unchanged);
         // The stale edit must not overwrite the newer title (prevents silent edit loss).
         assert_eq!(db.get_item("a").unwrap().unwrap().title, "v2");
+    }
+
+    #[test]
+    fn delete_item_reports_real_transitions_only() {
+        let db = mem_db();
+        db.upsert_item(&item("a", "v1", 100, 100)).unwrap();
+        // Removing a live row is a real transition.
+        assert!(db.delete_item("a").unwrap());
+        // A re-delivered/echoed delete of an already-tombstoned id is a no-op — this is what
+        // terminates the mirror delete loop.
+        assert!(!db.delete_item("a").unwrap());
+        // Deleting an id never seen still records a tombstone (one transition), then no-ops.
+        assert!(db.delete_item("ghost").unwrap());
+        assert!(!db.delete_item("ghost").unwrap());
+    }
+
+    #[test]
+    fn noop_delete_does_not_refresh_tombstone() {
+        let db = mem_db();
+        db.upsert_item(&item("a", "v1", 100, 100)).unwrap();
+        db.delete_item("a").unwrap();
+        let ts1 = db
+            .list_tombstones()
+            .unwrap()
+            .into_iter()
+            .find(|(k, _)| k == "a")
+            .unwrap()
+            .1;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        // A no-op delete must NOT advance deleted_at — refreshing it would reset the GC horizon
+        // and, in a two-way mirror, keep the delete bouncing forever.
+        assert!(!db.delete_item("a").unwrap());
+        let ts2 = db
+            .list_tombstones()
+            .unwrap()
+            .into_iter()
+            .find(|(k, _)| k == "a")
+            .unwrap()
+            .1;
+        assert_eq!(ts1, ts2, "no-op delete must not refresh deleted_at");
     }
 
     #[test]

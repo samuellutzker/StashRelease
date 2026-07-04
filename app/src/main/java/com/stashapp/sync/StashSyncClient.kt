@@ -2,8 +2,11 @@ package com.stashapp.sync
 
 import android.content.Context
 import android.graphics.BitmapFactory
+import android.os.Handler
+import android.os.Looper
 import android.util.Base64
 import android.util.Log
+import android.widget.Toast
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
 import com.stashapp.data.StashDatabase
@@ -127,6 +130,18 @@ class StashSyncClient(private val ctx: Context) {
 
     // Upload state queries waiting for server response: syncId -> deferred resume chunk index
     private val pendingUploadStateQueries = ConcurrentHashMap<String, CompletableDeferred<Int>>()
+
+    // List-formats requests awaiting a response (the "Custom" dialog), keyed by the link's syncId.
+    private val pendingFormatQueries = ConcurrentHashMap<String, CompletableDeferred<List<MediaFormat>>>()
+
+    // syncIds whose server-side media fetch is in flight. Authoritatively driven by the SERVER
+    // (media_fetching on connect + media_fetch_started/ended broadcasts), so the "downloading" state
+    // survives app restart and is visible to every connected client.
+    private val serverFetchingIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val _mediaFetching = MutableLiveData<Set<String>>(emptySet())
+    val mediaFetching: LiveData<Set<String>> = _mediaFetching
+    private fun postFetching() = _mediaFetching.postValue(serverFetchingIds.toSet())
+    private fun removeFetching(id: String) { serverFetchingIds.remove(id); postFetching() }
 
     // syncIds for which we've already retried once after a server hash-verify rejection.
     private val verifyRetries: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -264,6 +279,23 @@ class StashSyncClient(private val ctx: Context) {
                     pendingUploadStateQueries[msg.id]?.complete(msg.received)
                 }
                 is ServerMsg.FileUnavailable -> scope.launch { handleFileUnavailable(msg.id) }
+                is ServerMsg.MediaFormats -> pendingFormatQueries[msg.id]?.complete(msg.formats)
+                is ServerMsg.MediaReady -> scope.launch {
+                    // Persist for every client so the item shows "media on server" regardless of which
+                    // (or whether any) screen is open.
+                    repo.markLinkMediaReady(msg.id, msg.mimeType)
+                    removeFetching(msg.id)
+                }
+                is ServerMsg.MediaError -> {
+                    Log.w(TAG, "Media error for ${msg.id}: ${msg.message}")
+                    // A list-formats request is awaited by the Custom dialog; let it surface the error.
+                    // A fetch has no waiter, so toast it here (survives navigation / other screens).
+                    val handled = pendingFormatQueries[msg.id]?.completeExceptionally(MediaException(msg.message)) == true
+                    if (!handled) toastOnMain("Download failed: ${msg.message}")
+                }
+                is ServerMsg.MediaFetching -> { serverFetchingIds.clear(); serverFetchingIds.addAll(msg.ids); postFetching() }
+                is ServerMsg.MediaFetchStarted -> { serverFetchingIds.add(msg.id); postFetching() }
+                is ServerMsg.MediaFetchEnded -> removeFetching(msg.id)
                 is ServerMsg.Error -> {
                     // Generic errors (invalid id, file too large, bad chunk) are not tied to a
                     // specific download — don't touch download state. File-not-ready is reported
@@ -382,7 +414,10 @@ class StashSyncClient(private val ctx: Context) {
         // handles switching to a new server that hasn't received the files yet, where the old
         // server's confirmed flag would otherwise permanently block re-upload.
         val allLocal = repo.getAllSync()
-        allLocal.filter { it.type !in listOf("link", "text") && it.syncId.isNotBlank() }.forEach { item ->
+        // Include link/text: a stream link can have server-side media (has_file), and a fresh client
+        // must learn that so it shows "Download to device" instead of offering to re-fetch. (Text
+        // items never have a file, so reconciling them is a harmless no-op.)
+        allLocal.filter { it.syncId.isNotBlank() }.forEach { item ->
             val serverReports = serverHasFile.contains(item.syncId)
             if (item.serverHasFile != serverReports) repo.setServerHasFile(item.syncId, serverReports)
         }
@@ -561,25 +596,56 @@ class StashSyncClient(private val ctx: Context) {
                         }.getOrDefault(thumbnailPath)
                     }
                 }
-                "video" -> runCatching {
-                    val retriever = android.media.MediaMetadataRetriever()
-                    retriever.setDataSource(file.absolutePath)
-                    val frame = retriever.getFrameAtTime(0, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                    retriever.release()
-                    if (frame != null) {
-                        val thumb = android.graphics.Bitmap.createScaledBitmap(frame, 200, 200, true)
-                        thumbnailPath = FileStorage.saveThumbnail(ctx, thumb, item.id).absolutePath
-                        frame.recycle()
-                    }
-                }
+                "video" -> thumbnailPath = videoPoster(file.absolutePath, item.id) ?: thumbnailPath
             }
         }
 
-        repo.updateFileLocalBySyncId(syncId, fileLocal = true, content = file.absolutePath, thumbnailPath = thumbnailPath, fileSize = file.length())
+        if (item != null && item.type == "link") {
+            // Keep content = URL; the downloaded media is a side attachment. Determine the real media
+            // mime from the file (the link may still carry text/plain from when the URL was shared),
+            // store it + a video poster, and persist the poster separately (setMediaLocalPath doesn't
+            // touch content/thumbnail).
+            val mime = probeMediaMime(file.absolutePath)
+            val poster = if (mime.startsWith("video/")) videoPoster(file.absolutePath, item.id) else null
+            repo.setMediaLocalPath(syncId, file.absolutePath, file.length(), mime)
+            if (poster != null) repo.updateThumbnailPath(item.id, poster)
+        } else {
+            repo.updateFileLocalBySyncId(syncId, fileLocal = true, content = file.absolutePath, thumbnailPath = thumbnailPath, fileSize = file.length())
+        }
         postProgress(_downloadProgress, syncId, null)
         Log.d(TAG, "Downloaded $syncId (${file.length()} bytes)")
         TransferLog.log("DL ok $syncId (${file.length()} bytes)")
     }
+
+    /** The real media mime of a downloaded file — video/mp4 if it has a video track, else audio/mp4. */
+    private fun probeMediaMime(path: String): String = runCatching {
+        val r = android.media.MediaMetadataRetriever()
+        val hasVideo = try {
+            r.setDataSource(path)
+            r.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) == "yes"
+        } finally {
+            r.release()
+        }
+        if (hasVideo) "video/mp4" else "audio/mp4"
+    }.getOrDefault("video/mp4")
+
+    /** Save a small poster from the first frame of a video file; returns its path or null on failure. */
+    private fun videoPoster(videoPath: String, itemId: Long): String? = runCatching {
+        val retriever = android.media.MediaMetadataRetriever()
+        val frame = try {
+            retriever.setDataSource(videoPath)
+            retriever.getFrameAtTime(0, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        } finally {
+            retriever.release()
+        }
+        frame?.let {
+            val thumb = android.graphics.Bitmap.createScaledBitmap(it, 200, 200, true)
+            val path = FileStorage.saveThumbnail(ctx, thumb, itemId).absolutePath
+            if (thumb != it) thumb.recycle()
+            it.recycle()
+            path
+        }
+    }.getOrNull()
 
     /** Load in-progress downloads from disk so they can resume after app restart. */
     private fun loadPartialDownloadsFromDisk() {
@@ -721,6 +787,61 @@ class StashSyncClient(private val ctx: Context) {
         // both flushes on reconnect and blocks resurrection from a stale sync_meta.
         scope.launch { repo.enqueueDelete(syncId) }
         ws?.send(ClientMsg.deleteItem(syncId))
+    }
+
+    /** Thrown when a server-side media (yt-dlp) request fails or the socket isn't connected. */
+    class MediaException(message: String) : Exception(message)
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private fun toastOnMain(text: String) =
+        mainHandler.post { Toast.makeText(ctx, text, Toast.LENGTH_LONG).show() }
+
+    /** Ask the server for the downloadable formats of a stream [url] (Custom dialog). Suspends until
+     *  the server responds; throws [MediaException] on failure/timeout. */
+    suspend fun listFormats(syncId: String, url: String): List<MediaFormat> {
+        val deferred = CompletableDeferred<List<MediaFormat>>()
+        pendingFormatQueries[syncId] = deferred
+        return try {
+            if (ws?.send(ClientMsg.listFormats(syncId, url)) != true) throw MediaException("Not connected")
+            // Matches the server's 120s scan cap (yt-dlp -J is slow on small boxes like a Pi Zero).
+            kotlinx.coroutines.withTimeout(130_000) { deferred.await() }
+        } finally {
+            pendingFormatQueries.remove(syncId)
+        }
+    }
+
+    /** Whether the server is currently fetching media for [syncId]. */
+    fun isFetchingMedia(syncId: String): Boolean = syncId in serverFetchingIds
+
+    /** Ask the server to fetch [url]'s media (yt-dlp) for the link item [syncId]. Fire-and-forget:
+     *  the server owns the fetch lifecycle and broadcasts its state (media_fetch_started/ended), which
+     *  drives [mediaFetching] on every client. We optimistically mark it fetching for instant UI, and
+     *  the server deduplicates a second request for an already-running fetch. Completion arrives as
+     *  media_ready (sets serverHasFile) or media_error (toasts). */
+    fun startMediaFetch(syncId: String, url: String, height: Int?, audioOnly: Boolean, formatId: String?) {
+        if (isFetchingMedia(syncId)) return
+        if (ws?.send(ClientMsg.fetchMedia(syncId, url, height, audioOnly, formatId)) == true) {
+            serverFetchingIds.add(syncId)
+            postFetching()
+        } else {
+            toastOnMain("Not connected to sync server")
+        }
+    }
+
+    /** For a freshly-added link with no comment yet, fetch the page <title> in the background and set
+     *  it as the comment, then push the edit. No-op if the user already typed a comment. */
+    fun autoFillLinkTitle(syncId: String) {
+        scope.launch {
+            val item = repo.getBySyncId(syncId) ?: return@launch
+            if (item.type != "link" || item.title.isNotBlank()) return@launch
+            val title = withContext(Dispatchers.IO) { com.stashapp.utils.LinkTitle.fetch(item.content) } ?: return@launch
+            // Re-read: the user may have typed a comment while we were fetching — don't clobber it.
+            val current = repo.getBySyncId(syncId) ?: return@launch
+            if (current.type != "link" || current.title.isNotBlank()) return@launch
+            val now = System.currentTimeMillis()
+            repo.updateEdited(current.id, current.content, title, now)
+            repo.getById(current.id)?.let { pushItem(it, withFile = false) }
+        }
     }
 
     fun requestFile(syncId: String) {

@@ -15,5 +15,6 @@ class ViewItemViewModel(application: Application) : AndroidViewModel(application
         repo.updateEdited(id, content, title, updatedAt)
     suspend fun deleteById(id: Long) = repo.deleteById(id)
     suspend fun setCloudOnly(id: Long) = repo.setCloudOnly(id)
+    suspend fun removeLinkLocalMedia(id: Long) = repo.removeLinkLocalMedia(id)
     suspend fun setPinned(id: Long, pinned: Boolean, updatedAt: Long) = repo.setPinned(id, pinned, updatedAt)
 }

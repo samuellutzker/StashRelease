@@ -5,7 +5,7 @@ import androidx.lifecycle.LiveData
 class StashRepository(private val dao: StashDao, private val pendingDao: PendingOpDao? = null) {
     fun getAll(): LiveData<List<StashItem>> = dao.getAll()
     fun getByType(type: String): LiveData<List<StashItem>> = dao.getByType(type)
-    fun search(query: String): LiveData<List<StashItem>> = dao.search(query)
+    fun search(query: String): LiveData<List<StashItem>> = dao.search(escapeLike(query))
     suspend fun getById(id: Long) = dao.getById(id)
     fun getLiveById(id: Long) = dao.getLiveById(id)
     suspend fun getBySyncId(syncId: String) = dao.getBySyncId(syncId)
@@ -21,6 +21,9 @@ class StashRepository(private val dao: StashDao, private val pendingDao: Pending
     suspend fun updateFileLocalBySyncId(syncId: String, fileLocal: Boolean, content: String, thumbnailPath: String = "", fileSize: Long = 0) =
         dao.updateFileLocalBySyncId(syncId, fileLocal, content, thumbnailPath, fileSize)
     suspend fun setServerHasFile(syncId: String, present: Boolean) = dao.setServerHasFile(syncId, present)
+    suspend fun markLinkMediaReady(syncId: String, mimeType: String) = dao.markLinkMediaReady(syncId, mimeType)
+    suspend fun setMediaLocalPath(syncId: String, path: String, fileSize: Long, mimeType: String) = dao.setMediaLocalPath(syncId, path, fileSize, mimeType)
+    suspend fun removeLinkLocalMedia(id: Long) = dao.removeLinkLocalMedia(id)
 
     suspend fun updateEdited(id: Long, content: String, title: String, updatedAt: Long) = dao.updateEdited(id, content, title, updatedAt)
     suspend fun applyRemoteEdit(syncId: String, title: String, content: String, isPinned: Boolean, updatedAt: Long) =
@@ -29,7 +32,12 @@ class StashRepository(private val dao: StashDao, private val pendingDao: Pending
     suspend fun setCloudOnly(id: Long) = dao.setCloudOnly(id)
     fun getLocalOnly() = dao.getLocalOnly()
     fun getLocalOnlyByType(type: String) = dao.getLocalOnlyByType(type)
-    fun searchLocalOnly(query: String) = dao.searchLocalOnly(query)
+    fun searchLocalOnly(query: String) = dao.searchLocalOnly(escapeLike(query))
+
+    /** Escape LIKE wildcards so a literal % _ or \ in a search term matches text (pairs with the
+     *  DAO queries' ESCAPE '\'). Backslash must be escaped first. */
+    private fun escapeLike(q: String): String =
+        q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
     // ── Pending-ops queue (durable offline backstop) ──────────────────────────
 

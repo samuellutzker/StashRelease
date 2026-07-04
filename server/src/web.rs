@@ -1,11 +1,13 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use tokio::io::AsyncWriteExt;
+
 use axum::{
     body::Body,
-    extract::{DefaultBodyLimit, Multipart, Path, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Multipart, Path, State},
     http::{header, HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
     routing::{delete, get, post},
@@ -104,15 +106,17 @@ pub struct LoginForm {
 
 async fn post_login(
     State(state): State<Arc<WebState>>,
-    headers: HeaderMap,
+    peer: Option<ConnectInfo<SocketAddr>>,
     Form(form): Form<LoginForm>,
 ) -> impl IntoResponse {
-    // Extract IP for rate limiting: prefer X-Forwarded-For (reverse proxy), else 127.0.0.1.
-    let ip: IpAddr = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .and_then(|s| s.trim().parse().ok())
+    // Rate-limit on the real TCP peer IP (always present in production, wired via
+    // into_make_service_with_connect_info). X-Forwarded-For is deliberately NOT trusted:
+    // there is no trusted-proxy configuration, so honoring it would let any direct client
+    // forge a fresh IP per request and bypass the lockout entirely (matches the ws:// auth
+    // limiter, which also keys on the real peer address). The loopback fallback only applies
+    // when connect-info is absent (e.g. router unit tests driven via oneshot).
+    let ip: IpAddr = peer
+        .map(|ci| ci.0.ip())
         .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
 
     if !state.rate_limiter.check(ip) {
@@ -224,7 +228,22 @@ async fn get_file(
         Ok(file) => {
             let (filename, mime) = match state.db.get_item(&id) {
                 Ok(Some(ref item)) => {
-                    let name = if !item.content.is_empty() {
+                    let mime = if item.mime_type.is_empty() {
+                        "application/octet-stream".to_string()
+                    } else {
+                        item.mime_type.clone()
+                    };
+                    // For a file item `content` is the filename; for a link with fetched media
+                    // `content` is the source URL — a poor download name — so use the comment
+                    // (title) or a generic base, and give it an extension from the mime type.
+                    let name = if item.item_type == "link" {
+                        let base = if !item.title.trim().is_empty() {
+                            item.title.trim()
+                        } else {
+                            "media"
+                        };
+                        format!("{base}{}", ext_for_mime(&mime))
+                    } else if !item.content.is_empty() {
                         item.content.clone()
                     } else if !item.title.is_empty() {
                         item.title.clone()
@@ -241,11 +260,6 @@ async fn get_file(
                             }
                         })
                         .collect();
-                    let mime = if item.mime_type.is_empty() {
-                        "application/octet-stream".to_string()
-                    } else {
-                        item.mime_type.clone()
-                    };
                     (safe_name, mime)
                 }
                 _ => (id.clone(), "application/octet-stream".to_string()),
@@ -261,6 +275,17 @@ async fn get_file(
                 .into_response()
         }
         Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// A filename extension (with leading dot) for a media mime, so a downloaded link's media is saved
+/// with a usable name. Empty for anything we don't specifically know — a link's fetched media is
+/// always an mp4/m4a container (see media::output_mime), which covers the cases that matter here.
+fn ext_for_mime(mime: &str) -> &'static str {
+    match mime {
+        "video/mp4" => ".mp4",
+        "audio/mp4" => ".m4a",
+        _ => "",
     }
 }
 
@@ -324,31 +349,78 @@ async fn post_upload(
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
 
+    let id = uuid::Uuid::new_v4().to_string();
+    let uploads_dir = PathBuf::from(state.data_dir.as_str()).join("uploads");
+    if let Err(e) = tokio::fs::create_dir_all(&uploads_dir).await {
+        warn!("web upload: cannot create uploads dir: {e}");
+        return (StatusCode::INTERNAL_SERVER_ERROR, "could not store file").into_response();
+    }
+    let part_path = uploads_dir.join(format!("{id}.part"));
+
     let mut filename = String::new();
     let mut mime = String::new();
-    let mut data: Vec<u8> = Vec::new();
+    let mut total: usize = 0;
+    // Keep only the first TEXT_INLINE_MAX bytes in memory, so a small text upload can still be
+    // inlined below without buffering the whole file.
+    let mut head: Vec<u8> = Vec::new();
     let mut got_file = false;
 
     loop {
-        let field = match multipart.next_field().await {
+        let mut field = match multipart.next_field().await {
             Ok(Some(f)) => f,
             Ok(None) => break,
-            Err(e) => return (StatusCode::BAD_REQUEST, format!("bad upload: {e}")).into_response(),
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return (StatusCode::BAD_REQUEST, format!("bad upload: {e}")).into_response();
+            }
         };
-        if field.name() == Some("file") {
-            filename = field.file_name().unwrap_or("upload").to_string();
-            mime = field.content_type().unwrap_or("").to_string();
-            data = match field.bytes().await {
-                Ok(b) => b.to_vec(),
-                Err(e) => {
-                    return (StatusCode::BAD_REQUEST, format!("read error: {e}")).into_response()
+        if field.name() != Some("file") {
+            continue;
+        }
+        filename = field.file_name().unwrap_or("upload").to_string();
+        mime = field.content_type().unwrap_or("").to_string();
+        got_file = true;
+
+        // Stream the field straight to a .part file instead of buffering it whole in memory — a
+        // 2 GiB upload would otherwise allocate a 2 GiB Vec and OOM the box.
+        let mut file = match tokio::fs::File::create(&part_path).await {
+            Ok(f) => f,
+            Err(e) => {
+                warn!("web upload: cannot open part file: {e}");
+                return (StatusCode::INTERNAL_SERVER_ERROR, "could not store file").into_response();
+            }
+        };
+        loop {
+            match field.chunk().await {
+                Ok(Some(chunk)) => {
+                    total += chunk.len();
+                    if head.len() < TEXT_INLINE_MAX {
+                        let take = (TEXT_INLINE_MAX - head.len()).min(chunk.len());
+                        head.extend_from_slice(&chunk[..take]);
+                    }
+                    if let Err(e) = file.write_all(&chunk).await {
+                        warn!("web upload: write failed: {e}");
+                        let _ = tokio::fs::remove_file(&part_path).await;
+                        return (StatusCode::INTERNAL_SERVER_ERROR, "could not store file")
+                            .into_response();
+                    }
                 }
-            };
-            got_file = true;
+                Ok(None) => break,
+                Err(e) => {
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return (StatusCode::BAD_REQUEST, format!("read error: {e}")).into_response();
+                }
+            }
+        }
+        if let Err(e) = file.flush().await {
+            warn!("web upload: flush failed: {e}");
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return (StatusCode::INTERNAL_SERVER_ERROR, "could not store file").into_response();
         }
     }
 
-    if !got_file || data.is_empty() {
+    if !got_file || total == 0 {
+        let _ = tokio::fs::remove_file(&part_path).await;
         return (StatusCode::BAD_REQUEST, "no file provided").into_response();
     }
 
@@ -365,7 +437,6 @@ async fn post_upload(
         mime
     };
 
-    let id = uuid::Uuid::new_v4().to_string();
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -374,8 +445,11 @@ async fn post_upload(
     // A small .txt upload becomes an inline text item — no file on disk — to match how the Android
     // client stores notes (content = the text, title = first non-blank line). Larger text files are
     // treated as ordinary documents so the body isn't held wholesale in the DB/sync metadata.
-    if item_type == "text" && data.len() <= TEXT_INLINE_MAX {
-        if let Ok(text) = String::from_utf8(data.clone()) {
+    // `head` holds the whole body here because total <= TEXT_INLINE_MAX.
+    if item_type == "text" && total <= TEXT_INLINE_MAX {
+        if let Ok(text) = String::from_utf8(head.clone()) {
+            // Inlined into the DB — no file on disk, so drop the streamed .part.
+            let _ = tokio::fs::remove_file(&part_path).await;
             let title = text
                 .lines()
                 .find(|l| !l.trim().is_empty())
@@ -424,11 +498,13 @@ async fn post_upload(
     let dest = PathBuf::from(state.data_dir.as_str())
         .join("files")
         .join(&id);
-    let file_hash = crate::hash::bytes_sha256(&data);
-    if let Err(e) = tokio::fs::write(&dest, &data).await {
-        warn!("web upload: write failed: {e}");
+    // Move the streamed upload into place, then hash it from disk (no full-file buffer).
+    if let Err(e) = tokio::fs::rename(&part_path, &dest).await {
+        warn!("web upload: finalize failed: {e}");
+        let _ = tokio::fs::remove_file(&part_path).await;
         return (StatusCode::INTERNAL_SERVER_ERROR, "could not store file").into_response();
     }
+    let file_hash = crate::hash::file_sha256(&dest).await.unwrap_or_default();
 
     // Mirror the Android model: the filename lives in `content`, `title` is the (blank) user comment,
     // and the file is already present on this server (has_file = true).
@@ -448,7 +524,9 @@ async fn post_upload(
 
     match state.db.upsert_item(&item) {
         Ok(_) => {
-            let _ = state.db.set_has_file(&id, true);
+            if let Err(e) = state.db.set_has_file(&id, true) {
+                tracing::error!("set_has_file failed for uploaded {id}: {e}");
+            }
             // Tell the mirror peer about the item with has_file=false: the actual bytes are pushed
             // separately by the FileAvailable event below. Advertising has_file=true here would make
             // the peer's QueryUploadState handler report the upload "already complete" (it keys off
@@ -812,15 +890,16 @@ mod tests {
     use axum::{body::Body, http::Request};
     use tower::ServiceExt; // for `oneshot`
 
-    /// Build a minimal WebState backed by an in-memory DB and a temp config file.
-    fn test_state(config_path: &str) -> Arc<WebState> {
+    /// Build a minimal WebState backed by an in-memory DB and a temp config file, serving files
+    /// from `data_dir`.
+    fn test_state_in(config_path: &str, data_dir: &str) -> Arc<WebState> {
         let db = Arc::new(crate::db::Database::open(":memory:").expect("mem db"));
         let password_hash = crate::config::hash_password("test");
         Arc::new(WebState {
             db,
             password_hash: Arc::new(RwLock::new(password_hash)),
             config_path: config_path.to_string(),
-            data_dir: Arc::new("/tmp".to_string()),
+            data_dir: Arc::new(data_dir.to_string()),
             registry: Arc::new(crate::session::ClientRegistry::new()),
             mirror_tx: crate::mirror::new_channel(),
             mirror_connected: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -828,6 +907,17 @@ mod tests {
             tls_fingerprint: None,
             rate_limiter: Arc::new(crate::ratelimit::RateLimiter::new()),
         })
+    }
+
+    fn test_state(config_path: &str) -> Arc<WebState> {
+        test_state_in(config_path, "/tmp")
+    }
+
+    async fn body_string(resp: Response) -> String {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
     }
 
     /// Obtain a valid session cookie by posting the correct password to /login.
@@ -847,6 +937,14 @@ mod tests {
             .to_str()
             .unwrap()
             .to_string()
+    }
+
+    #[test]
+    fn ext_for_mime_maps_media_containers() {
+        assert_eq!(ext_for_mime("video/mp4"), ".mp4");
+        assert_eq!(ext_for_mime("audio/mp4"), ".m4a");
+        assert_eq!(ext_for_mime("application/octet-stream"), "");
+        assert_eq!(ext_for_mime(""), "");
     }
 
     // ── M1: /login Set-Cookie must include SameSite=Lax ─────────────────────
@@ -951,6 +1049,153 @@ mod tests {
             file_hash: String::new(),
             thumbnail_b64: String::new(),
         }
+    }
+
+    // ── TEST-7: GET /api/items + GET /api/file/:id (auth, content-type, 404, filename) ──────
+
+    #[tokio::test]
+    async fn get_items_requires_auth() {
+        let tmp = format!("/tmp/stash_web_items_noauth_{}.toml", std::process::id());
+        let app = router(test_state(&tmp));
+        let req = Request::builder()
+            .uri("/api/items")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn get_items_returns_json_with_item() {
+        let tmp = format!("/tmp/stash_web_items_{}.toml", std::process::id());
+        let state = test_state(&tmp);
+        let id = "33333333-3333-3333-3333-333333333333";
+        state.db.upsert_item(&web_item(id)).expect("insert");
+
+        let cookie = login_cookie(router(Arc::clone(&state)), "test").await;
+        let req = Request::builder()
+            .uri("/api/items")
+            .header("cookie", &cookie)
+            .body(Body::empty())
+            .unwrap();
+        let resp = router(Arc::clone(&state)).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("application/json"));
+        assert!(body_string(resp).await.contains(id), "item must be listed");
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[tokio::test]
+    async fn get_file_requires_auth_and_validates_id() {
+        let tmp = format!("/tmp/stash_web_file_auth_{}.toml", std::process::id());
+        let state = test_state(&tmp);
+        let uuid = "44444444-4444-4444-4444-444444444444";
+
+        // No cookie → 401 (before any id validation).
+        let req = Request::builder()
+            .uri(format!("/api/file/{uuid}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router(Arc::clone(&state))
+                .oneshot(req)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let cookie = login_cookie(router(Arc::clone(&state)), "test").await;
+        // Authed but malformed id → 400.
+        let req = Request::builder()
+            .uri("/api/file/not-a-uuid")
+            .header("cookie", &cookie)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router(Arc::clone(&state))
+                .oneshot(req)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        // Authed, valid id, but no file on disk → 404.
+        let req = Request::builder()
+            .uri(format!("/api/file/{uuid}"))
+            .header("cookie", &cookie)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router(Arc::clone(&state))
+                .oneshot(req)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[tokio::test]
+    async fn get_file_serves_link_media_with_derived_name() {
+        let dir = std::env::temp_dir().join(format!("stash-web-file-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("files")).unwrap();
+        let tmp = format!("/tmp/stash_web_file_ok_{}.toml", std::process::id());
+        let state = test_state_in(&tmp, dir.to_str().unwrap());
+        let id = "55555555-5555-5555-5555-555555555555";
+        // A link with fetched media: content is the URL, mime is video/mp4, has_file=true.
+        let item = Item {
+            id: id.to_string(),
+            title: "My Clip".to_string(),
+            content: "https://youtube.com/watch?v=xyz".to_string(),
+            item_type: "link".to_string(),
+            mime_type: "video/mp4".to_string(),
+            is_pinned: false,
+            created_at: 1,
+            updated_at: 1,
+            has_file: true,
+            file_hash: String::new(),
+            thumbnail_b64: String::new(),
+        };
+        state.db.upsert_item(&item).unwrap();
+        std::fs::write(dir.join("files").join(id), b"fake-video-bytes").unwrap();
+
+        let cookie = login_cookie(router(Arc::clone(&state)), "test").await;
+        let req = Request::builder()
+            .uri(format!("/api/file/{id}"))
+            .header("cookie", &cookie)
+            .body(Body::empty())
+            .unwrap();
+        let resp = router(Arc::clone(&state)).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "video/mp4"
+        );
+        let cd = resp
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        // Download name comes from the comment + mime extension, NOT the raw URL.
+        assert!(cd.contains("My Clip.mp4"), "cd={cd}");
+        assert!(
+            !cd.contains("youtube"),
+            "URL must not be used as filename: {cd}"
+        );
+        assert_eq!(body_string(resp).await, "fake-video-bytes");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[tokio::test]

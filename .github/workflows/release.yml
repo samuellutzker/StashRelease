@@ -53,11 +53,12 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Cache cargo (native targets)
-        if: ${{ !matrix.use_cross }}
-        uses: Swatinem/rust-cache@v2
+      # Cache for every target (native and cross). A per-target key keeps the matrix entries from
+      # sharing one cache — they build distinct target dirs.
+      - uses: Swatinem/rust-cache@v2
         with:
           workspaces: server
+          key: ${{ matrix.target }}
 
       - name: Install cross
         if: matrix.use_cross
@@ -107,12 +108,12 @@ jobs:
         run: yes | $ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager --licenses 2>/dev/null || true
       - name: Create Room schema directory
         run: mkdir -p app/schemas
-      - name: Build debug APK
-        run: ./gradlew assembleDebug --no-daemon
+      - name: Build release APK
+        run: ./gradlew assembleRelease --no-daemon
       - uses: actions/upload-artifact@v4
         with:
           name: stash-android.apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: app/build/outputs/apk/release/app-release.apk
 
   release:
     needs: [build, apk]

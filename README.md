@@ -30,6 +30,9 @@ docker compose -f docker/compose.yml up -d
 
 Data persists in a Docker volume. To update: rebuild the image and restart the container.
 
+The image bundles **ffmpeg** and a recent **yt-dlp** (refreshed on each start), so the optional
+"download stream links" feature works out of the box — no extra setup.
+
 ## Sync server — bare metal
 
 ```bash
@@ -55,6 +58,13 @@ host          = "192.168.1.x:9876"
 password_hash = "<sha256-hex-of-peer-password>"
 tls           = true
 ```
+
+**Optional — download stream links.** To let clients pull media from a stashed link (YouTube etc.),
+install [`yt-dlp`](https://github.com/yt-dlp/yt-dlp/wiki/Installation) and `ffmpeg` on the server
+(`ffmpeg` from your package manager; `yt-dlp` as the standalone binary, which self-updates with
+`yt-dlp -U`). Both are optional: without them the server runs normally and just reports "Media fetch
+not supported" to the client. Point the server at non-`PATH` installs with the `STASH_YTDLP` /
+`STASH_FFMPEG` environment variables.
 
 ### systemd
 

@@ -15,6 +15,7 @@ import android.view.View
 import android.widget.HorizontalScrollView
 import android.widget.EditText
 import android.widget.ImageView
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.viewModels
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
@@ -66,6 +67,20 @@ class MainActivity : AppCompatActivity() {
         observeItems()
         observeFilter()
         observeSyncState()
+
+        // A selection ActionMode swallows Back; otherwise fall through to the default handling.
+        // OnBackPressedCallback replaces the deprecated onBackPressed() override (API 33+).
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (actionMode != null) {
+                    actionMode?.finish()
+                } else {
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                    isEnabled = true
+                }
+            }
+        })
     }
 
     private fun checkAndShareCrashLog() {
@@ -446,6 +461,15 @@ class MainActivity : AppCompatActivity() {
         viewModel.setCloudOnly(item.id)
     }
 
+    /** "Remove locally only" for a link's downloaded media: drop the local media (+ poster) but keep
+     *  the link (content = URL) and its server copy. Must NOT clear content like ghostItem does. */
+    private fun ghostLinkMedia(item: com.stashapp.data.StashItem) {
+        if (item.syncId.isNotBlank()) (application as StashApp).syncClient.cancelDownload(item.syncId)
+        if (item.mediaLocalPath.isNotBlank()) runCatching { File(item.mediaLocalPath).delete() }
+        if (item.thumbnailPath.isNotBlank()) runCatching { File(item.thumbnailPath).delete() }
+        viewModel.removeLinkLocalMedia(item.id)
+    }
+
     private fun confirmBulkDelete() {
         val count = adapter.selectedIds.size
         if (count == 0) return
@@ -617,14 +641,19 @@ class MainActivity : AppCompatActivity() {
         val isFileItem = item.type !in listOf("link", "text")
 
         val cloudOnly = isFileItem && !item.fileLocal
+        // A link with downloaded media can also drop just the local copy (keeping link + server media).
+        val linkHasLocalMedia = item.type == "link" && item.serverHasFile &&
+            item.mediaLocalPath.isNotBlank() && File(item.mediaLocalPath).exists()
         val builder = AlertDialog.Builder(this).setTitle("Remove from Stash?")
         when {
             connected && cloudOnly -> builder
                 .setPositiveButton("Delete from cloud") { _, _ -> performFullDelete(item) }
                 .setNegativeButton("Cancel") { _, _ -> onCancel?.invoke() }
-            connected && isFileItem -> builder
+            connected && (isFileItem || linkHasLocalMedia) -> builder
                 .setPositiveButton("Remove everywhere") { _, _ -> performFullDelete(item) }
-                .setNeutralButton("Remove locally only") { _, _ -> ghostItem(item) }
+                .setNeutralButton("Remove locally only") { _, _ ->
+                    if (linkHasLocalMedia) ghostLinkMedia(item) else ghostItem(item)
+                }
                 .setNegativeButton("Cancel") { _, _ -> onCancel?.invoke() }
             connected && !isFileItem -> builder
                 .setPositiveButton("Remove") { _, _ -> performFullDelete(item) }
@@ -705,12 +734,12 @@ class MainActivity : AppCompatActivity() {
     override fun onPrepareOptionsMenu(menu: Menu): Boolean {
         val syncItem = menu.findItem(R.id.action_sync_settings) ?: return super.onPrepareOptionsMenu(menu)
         val state = (application as StashApp).syncClient.state.value ?: SyncState.DISABLED
-        val color = when (state) {
-            SyncState.CONNECTED -> Color.parseColor("#4CAF50")   // green
-            SyncState.CONNECTING -> Color.parseColor("#FFC107")  // amber
-            SyncState.DISCONNECTED -> Color.parseColor("#F44336") // red
-            SyncState.DISABLED -> Color.parseColor("#9E9E9E")    // grey
-        }
+        val color = ContextCompat.getColor(this, when (state) {
+            SyncState.CONNECTED -> R.color.syncConnected
+            SyncState.CONNECTING -> R.color.syncConnecting
+            SyncState.DISCONNECTED -> R.color.syncDisconnected
+            SyncState.DISABLED -> R.color.syncDisabled
+        })
         syncItem.icon?.let { icon ->
             val wrapped = DrawableCompat.wrap(icon.mutate())
             DrawableCompat.setTint(wrapped, color)
@@ -754,8 +783,4 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    override fun onBackPressed() {
-        if (actionMode != null) { actionMode?.finish(); return }
-        super.onBackPressed()
-    }
 }

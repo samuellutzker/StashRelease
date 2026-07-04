@@ -463,8 +463,17 @@ function openModal(id){
     // This prevents javascript: URIs (and other dangerous schemes like data:, blob:, vbscript:)
     // from being executed via the "Open Link" button.  A link item whose content was set to
     // "javascript:alert(1)" would otherwise run arbitrary JS in the web UI origin.
-    mkBtn('lnk','🔗 Open Link',()=>{ const u=item.content; if(u&&(u.startsWith('https://')||u.startsWith('http://'))) window.open(u,'_blank'); });
-    mkBtn('neu','📋 Copy URL',()=>{ navigator.clipboard?.writeText(item.content); });
+    const openLink=()=>mkBtn('lnk','🔗 Open Link',()=>{ const u=item.content; if(u&&(u.startsWith('https://')||u.startsWith('http://'))) window.open(u,'_blank'); });
+    if(item.has_file){
+      // The link has fetched media attached (has_file flips true only once the file is on the server,
+      // never mid-download). Offer Download and drop Copy URL so the dialog stays at three buttons
+      // (Download / Open Link / Delete) instead of overflowing to four.
+      mkBtn('pri','⬇ Download',()=>{ window.location.href='/api/file/'+item.id; });
+      openLink();
+    } else {
+      openLink();
+      mkBtn('neu','📋 Copy URL',()=>{ navigator.clipboard?.writeText(item.content); });
+    }
   } else if(t==='text'){
     mkBtn('pri','📋 Copy Text',()=>{ navigator.clipboard?.writeText(item.content); });
   } else if(item.has_file){

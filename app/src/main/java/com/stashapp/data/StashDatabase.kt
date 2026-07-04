@@ -7,7 +7,7 @@ import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
-@Database(entities = [StashItem::class, PendingOp::class], version = 8, exportSchema = true)
+@Database(entities = [StashItem::class, PendingOp::class], version = 9, exportSchema = true)
 abstract class StashDatabase : RoomDatabase() {
 
     abstract fun stashDao(): StashDao
@@ -71,10 +71,18 @@ abstract class StashDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Local path of media downloaded for a stream-link item (YouTube etc.). Empty until
+                // the user pulls the server-fetched media to this device; content still holds the URL.
+                db.execSQL("ALTER TABLE stash_items ADD COLUMN mediaLocalPath TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         fun getDatabase(context: Context): StashDatabase =
             INSTANCE ?: synchronized(this) {
                 Room.databaseBuilder(context.applicationContext, StashDatabase::class.java, "stash_db")
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
                     .build()
                     .also { INSTANCE = it }
             }

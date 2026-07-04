@@ -35,6 +35,9 @@ fun SyncItem.toStashItem(): StashItem = StashItem(
     source = "cloud",
     fileLocal = type in LINK_TEXT,
     fileHash = fileHash,
+    // A cloud item's file presence follows the server's report (so a link with server-side media is
+    // immediately known to have it, and shows "Download to device" on a fresh client).
+    serverHasFile = hasFile,
 )
 
 /**

@@ -72,6 +72,7 @@ class StashViewModel(application: Application) : AndroidViewModel(application) {
     /** Awaitable delete so a caller can sequence work (e.g. an orphan sweep) after the row is gone. */
     suspend fun deleteByIdNow(id: Long) = repo.deleteById(id)
     fun setCloudOnly(id: Long) = viewModelScope.launch { repo.setCloudOnly(id) }
+    fun removeLinkLocalMedia(id: Long) = viewModelScope.launch { repo.removeLinkLocalMedia(id) }
     fun togglePin(item: StashItem) = viewModelScope.launch {
         val now = System.currentTimeMillis()
         repo.setPinned(item.id, !item.isPinned, now)

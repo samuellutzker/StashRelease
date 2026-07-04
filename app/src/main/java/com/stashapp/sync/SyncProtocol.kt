@@ -48,6 +48,25 @@ data class SyncItem(
     }
 }
 
+/** One downloadable format offered by the server for a stream link (the "Custom…" dialog). */
+data class MediaFormat(
+    val formatId: String,
+    val label: String,
+    val height: Int?,
+    val ext: String,
+    val filesize: Long?
+) {
+    companion object {
+        fun fromJson(o: JSONObject) = MediaFormat(
+            formatId = o.optString("format_id"),
+            label = o.optString("label"),
+            height = if (o.isNull("height")) null else o.optInt("height"),
+            ext = o.optString("ext"),
+            filesize = if (o.isNull("filesize")) null else o.optLong("filesize")
+        )
+    }
+}
+
 sealed class ServerMsg {
     data class Challenge(val nonce: String) : ServerMsg()
     object AuthOk : ServerMsg()
@@ -63,6 +82,18 @@ sealed class ServerMsg {
     data class UploadState(val id: String, val received: Int) : ServerMsg()
     /** The item exists but its file isn't on this server yet (transient — retry just this id). */
     data class FileUnavailable(val id: String) : ServerMsg()
+    /** Available formats for a stream link (response to list_formats). */
+    data class MediaFormats(val id: String, val formats: List<MediaFormat>) : ServerMsg()
+    /** Server finished fetching a link's media; it's now stored (has_file) and pullable via request_file. */
+    data class MediaReady(val id: String, val mimeType: String, val size: Long) : ServerMsg()
+    /** A server-side media fetch/list failed. */
+    data class MediaError(val id: String, val message: String) : ServerMsg()
+    /** The set of items the server is currently fetching media for (sent on connect). */
+    data class MediaFetching(val ids: List<String>) : ServerMsg()
+    /** A server-side media fetch started (broadcast to all clients). */
+    data class MediaFetchStarted(val id: String) : ServerMsg()
+    /** A server-side media fetch ended, success or failure (broadcast to all clients). */
+    data class MediaFetchEnded(val id: String) : ServerMsg()
     data class Error(val message: String, val context: String = "") : ServerMsg()
     object Unknown : ServerMsg()
 
@@ -86,6 +117,19 @@ sealed class ServerMsg {
                 "file_verify_failed" -> FileVerifyFailed(o.getString("id"))
                 "upload_state" -> UploadState(o.getString("id"), o.optInt("received", 0))
                 "file_unavailable" -> FileUnavailable(o.getString("id"))
+                "media_formats" -> MediaFormats(
+                    o.getString("id"),
+                    o.optJSONArray("formats")?.let { arr ->
+                        (0 until arr.length()).map { MediaFormat.fromJson(arr.getJSONObject(it)) }
+                    } ?: emptyList()
+                )
+                "media_ready" -> MediaReady(o.getString("id"), o.optString("mime_type"), o.optLong("size"))
+                "media_error" -> MediaError(o.getString("id"), o.optString("message"))
+                "media_fetching" -> MediaFetching(
+                    o.optJSONArray("ids")?.let { arr -> (0 until arr.length()).map { arr.getString(it) } } ?: emptyList()
+                )
+                "media_fetch_started" -> MediaFetchStarted(o.getString("id"))
+                "media_fetch_ended" -> MediaFetchEnded(o.getString("id"))
                 "error" -> Error(o.optString("message"), o.optString("context"))
                 else -> Unknown
             }
@@ -126,4 +170,16 @@ object ClientMsg {
     fun queryUploadState(syncId: String, total: Int) = JSONObject().apply {
         put("type", "query_upload_state"); put("id", syncId); put("total", total)
     }.toString()
+
+    fun listFormats(syncId: String, url: String) = JSONObject().apply {
+        put("type", "list_formats"); put("id", syncId); put("url", url)
+    }.toString()
+
+    fun fetchMedia(syncId: String, url: String, height: Int?, audioOnly: Boolean, formatId: String?) =
+        JSONObject().apply {
+            put("type", "fetch_media"); put("id", syncId); put("url", url)
+            if (height != null) put("height", height)
+            if (audioOnly) put("audio_only", true)
+            if (formatId != null) put("format_id", formatId)
+        }.toString()
 }

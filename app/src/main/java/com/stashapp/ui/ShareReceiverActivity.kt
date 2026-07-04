@@ -86,33 +86,53 @@ class ShareReceiverActivity : AppCompatActivity() {
         }
     }
 
+    // Typed getParcelableExtra: the untyped/reified overloads are deprecated on API 33+.
+    @Suppress("DEPRECATION")
+    private fun Intent.streamUri(): Uri? =
+        if (android.os.Build.VERSION.SDK_INT >= 33) getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        else getParcelableExtra(Intent.EXTRA_STREAM)
+
+    @Suppress("DEPRECATION")
+    private fun Intent.streamUris(): ArrayList<Uri>? =
+        if (android.os.Build.VERSION.SDK_INT >= 33) getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        else getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+
     private fun processSingle(intent: Intent) {
         val mimeType = intent.type ?: "application/octet-stream"
-        val uri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+        val uri = intent.streamUri()
         val text = intent.getStringExtra(Intent.EXTRA_TEXT)
 
         if (uri != null) showProgress()
         lifecycleScope.launch {
-            val item = withContext(Dispatchers.IO) {
-                when {
-                    uri != null -> saveFile(uri, mimeType)
-                    text != null -> saveText(text, mimeType)
-                    else -> null
+            // runCatching so a throw from saveFile/saveText (e.g. openInputStream returns null when a
+            // one-shot share URI grant has expired) can't escape the coroutine and strand the activity
+            // on an undismissable spinner — hideProgress()/finish() must always run. Mirrors processView.
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    when {
+                        uri != null -> saveFile(uri, mimeType)
+                        text != null -> saveText(text, mimeType)
+                        else -> null
+                    }
                 }
             }
             hideProgress()
+            val item = result.getOrNull()
             if (item != null) {
                 showSaved(1)
                 (application as StashApp).syncClient.pushItem(item)
                 // Guarantee the upload finishes even if we're backgrounded/killed before it does.
                 SyncWorker.enqueue(applicationContext)
+            } else if (result.isFailure && uri != null) {
+                Toast.makeText(this@ShareReceiverActivity, "Couldn't save this file", Toast.LENGTH_SHORT).show()
             }
+            // null (not failure) = duplicate; toast already shown inside saveFile/saveText
             finish()
         }
     }
 
     private fun processMultiple(intent: Intent) {
-        val uris = intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM) ?: run { finish(); return }
+        val uris = intent.streamUris() ?: run { finish(); return }
         val mimeType = intent.type ?: "application/octet-stream"
 
         showProgress()
@@ -155,18 +175,23 @@ class ShareReceiverActivity : AppCompatActivity() {
                 if (bmp != null) {
                     val thumb = android.graphics.Bitmap.createScaledBitmap(bmp, 200, 200, true)
                     thumbPath = FileStorage.saveThumbnail(this, thumb, UUID.randomUUID().leastSignificantBits).absolutePath
+                    if (thumb != bmp) thumb.recycle()
                     bmp.recycle()
                 }
             }
         } else if (type == "video") {
             runCatching {
                 val retriever = android.media.MediaMetadataRetriever()
-                retriever.setDataSource(file.absolutePath)
-                val frame = retriever.getFrameAtTime(0, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                retriever.release()
+                val frame = try {
+                    retriever.setDataSource(file.absolutePath)
+                    retriever.getFrameAtTime(0, android.media.MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                } finally {
+                    retriever.release()
+                }
                 if (frame != null) {
                     val thumb = android.graphics.Bitmap.createScaledBitmap(frame, 200, 200, true)
                     thumbPath = FileStorage.saveThumbnail(this, thumb, UUID.randomUUID().leastSignificantBits).absolutePath
+                    if (thumb != frame) thumb.recycle()
                     frame.recycle()
                 }
             }
@@ -216,6 +241,8 @@ class ShareReceiverActivity : AppCompatActivity() {
             sourceDomain = domain,
             syncId = syncId
         ))
+        // Auto-fill the comment from the page title (background; only if no comment was set).
+        if (isUrl) (application as StashApp).syncClient.autoFillLinkTitle(syncId)
         return repo.getById(id)
     }
 

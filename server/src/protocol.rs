@@ -41,9 +41,55 @@ pub enum ServerMsg {
     FileUnavailable {
         id: String,
     },
+    /// Available formats for a stream link, in response to `ListFormats` (the "Custom…" dialog).
+    MediaFormats {
+        id: String,
+        formats: Vec<MediaFormat>,
+    },
+    /// The server finished fetching a stream link's media (yt-dlp). The file is now stored under
+    /// files/<id> with `has_file` set; the client can pull it on demand via `RequestFile`. Carries
+    /// the media mime so the client renders the right player without disturbing edit timestamps.
+    MediaReady {
+        id: String,
+        mime_type: String,
+        size: u64,
+    },
+    /// The server-side media fetch failed (bad url, yt-dlp/extractor error, etc.).
+    MediaError {
+        id: String,
+        message: String,
+    },
+    /// The set of items the server is currently fetching media for. Sent to a client right after it
+    /// authenticates, so a fresh/reconnecting client (and any second client) shows the in-progress
+    /// "downloading" state.
+    MediaFetching {
+        ids: Vec<String>,
+    },
+    /// Broadcast when a server-side media fetch begins.
+    MediaFetchStarted {
+        id: String,
+    },
+    /// Broadcast when a server-side media fetch ends (whether it succeeded or failed).
+    MediaFetchEnded {
+        id: String,
+    },
     Error {
         message: String,
     },
+}
+
+/// A single downloadable format for a stream link (subset of yt-dlp's format list), shown in the
+/// "Custom…" resolution dialog.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaFormat {
+    pub format_id: String,
+    /// Human label, e.g. "720p mp4" or "audio only (m4a)".
+    pub label: String,
+    #[serde(default)]
+    pub height: Option<u32>,
+    pub ext: String,
+    #[serde(default)]
+    pub filesize: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +130,24 @@ pub enum ClientMsg {
         id: String,
         #[serde(default)]
         total: u32,
+    },
+    /// Ask the server to list the downloadable formats for a stream link (Custom dialog).
+    ListFormats {
+        id: String,
+        url: String,
+    },
+    /// Ask the server to download a stream link's media (via yt-dlp) and store it under files/<id>.
+    /// `audio_only` extracts audio; otherwise `format_id` (an explicit pick) wins over `height`
+    /// (a bucket cap), and both absent means best available.
+    FetchMedia {
+        id: String,
+        url: String,
+        #[serde(default)]
+        height: Option<u32>,
+        #[serde(default)]
+        audio_only: bool,
+        #[serde(default)]
+        format_id: Option<String>,
     },
 }
 

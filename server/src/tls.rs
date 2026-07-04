@@ -206,3 +206,77 @@ pub fn mirror_connector(
         .with_no_client_auth();
     Ok(tokio_tungstenite::Connector::Rustls(Arc::new(config)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_rustls::rustls::pki_types::{ServerName, UnixTime};
+
+    /// Generate a throwaway self-signed cert in a temp dir and return its leaf DER.
+    fn test_leaf() -> CertificateDer<'static> {
+        let dir = std::env::temp_dir().join(format!(
+            "stash-tls-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        generate_self_signed(cert_path.to_str().unwrap(), key_path.to_str().unwrap()).unwrap();
+        let certs = load_certs(cert_path.to_str().unwrap()).unwrap();
+        let leaf = certs.into_iter().next().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        leaf
+    }
+
+    #[test]
+    fn fingerprint_is_uppercase_colon_hex_of_32_bytes() {
+        let fp = fingerprint_of(&test_leaf());
+        let parts: Vec<&str> = fp.split(':').collect();
+        assert_eq!(parts.len(), 32, "SHA-256 is 32 bytes: {fp}");
+        for p in &parts {
+            assert_eq!(p.len(), 2, "each byte is two hex digits: {p}");
+            assert!(
+                p.chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()),
+                "fingerprint must be uppercase hex: {p}"
+            );
+        }
+    }
+
+    #[test]
+    fn pinned_verifier_accepts_matching_rejects_mismatch_and_allows_none() {
+        let leaf = test_leaf();
+        let fp = fingerprint_of(&leaf);
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let name = ServerName::try_from("localhost").unwrap();
+        let now = UnixTime::now();
+
+        // Matching pin (compared case-insensitively) is accepted.
+        let matching = PinnedVerifier {
+            pinned: Some(fp.to_lowercase()),
+            provider: Arc::clone(&provider),
+        };
+        assert!(matching
+            .verify_server_cert(&leaf, &[], &name, &[], now)
+            .is_ok());
+
+        // A different pin is rejected (this is the MITM defense).
+        let mismatch = PinnedVerifier {
+            pinned: Some("00:11:22:33".to_string()),
+            provider: Arc::clone(&provider),
+        };
+        assert!(mismatch
+            .verify_server_cert(&leaf, &[], &name, &[], now)
+            .is_err());
+
+        // No pin = encrypt-only: any cert accepted (fingerprint just logged).
+        let unpinned = PinnedVerifier {
+            pinned: None,
+            provider,
+        };
+        assert!(unpinned
+            .verify_server_cert(&leaf, &[], &name, &[], now)
+            .is_ok());
+    }
+}

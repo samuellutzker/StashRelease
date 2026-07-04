@@ -13,3 +13,38 @@ pub fn verify_hash(argon2_hash: &str, sha256_hex: &str) -> bool {
         .verify_password(&sha256_bytes, &parsed)
         .is_ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{hash_password, sha256_hex};
+
+    #[test]
+    fn round_trips_correct_password() {
+        // The server stores Argon2id(SHA-256(pw)); the client sends SHA-256(pw) as hex.
+        let stored = hash_password("hunter2");
+        assert!(verify_hash(&stored, &sha256_hex("hunter2")));
+    }
+
+    #[test]
+    fn rejects_wrong_password() {
+        let stored = hash_password("hunter2");
+        assert!(!verify_hash(&stored, &sha256_hex("wrong")));
+    }
+
+    #[test]
+    fn rejects_non_hex_client_input() {
+        let stored = hash_password("hunter2");
+        // Not valid hex → hex::decode fails → false (never reaches argon2).
+        assert!(!verify_hash(&stored, "zzzz"));
+        // Odd-length hex is also invalid.
+        assert!(!verify_hash(&stored, "abc"));
+    }
+
+    #[test]
+    fn rejects_malformed_stored_hash() {
+        // A non-PHC stored hash can't be parsed → false, even with the right password bytes.
+        assert!(!verify_hash("not-a-phc-string", &sha256_hex("hunter2")));
+        assert!(!verify_hash("", &sha256_hex("hunter2")));
+    }
+}

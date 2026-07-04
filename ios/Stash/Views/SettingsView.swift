@@ -11,6 +11,7 @@ struct SettingsView: View {
     @State private var useTls = SyncSettings.useTls
     @State private var autoDownload = SyncSettings.autoDownload
     @State private var certFingerprint = SyncSettings.certFingerprint
+    @State private var scannedFingerprint = ""
     @State private var showScanner = false
     @State private var scanStatus = ""
 
@@ -82,7 +83,7 @@ struct SettingsView: View {
     }
 
     private func applyQrResult(_ text: String) {
-        // Format: stash://HOST:PORT?tls=1
+        // Format: stash://HOST:PORT?tls=1&fp=FINGERPRINT
         guard let url = URL(string: text), url.scheme == "stash",
               let host = url.host, !host.isEmpty else {
             scanStatus = "Not a valid Stash QR code"
@@ -92,7 +93,13 @@ struct SettingsView: View {
         self.port = url.port.map(String.init) ?? "9876"
         let components = URLComponents(string: text)
         self.useTls = components?.queryItems?.first(where: { $0.name == "tls" })?.value == "1"
-        scanStatus = "QR scanned — enter password and save"
+        // Capture the TLS fingerprint the QR carries out-of-band; applied in save() so the first
+        // connect is verified against it instead of blind trust-on-first-use.
+        self.scannedFingerprint = components?.queryItems?.first(where: { $0.name == "fp" })?.value?
+            .trimmingCharacters(in: .whitespaces) ?? ""
+        scanStatus = (useTls && !scannedFingerprint.isEmpty)
+            ? "QR scanned — certificate pinned. Enter password and save"
+            : "QR scanned — enter password and save"
     }
 
     private func save() {
@@ -101,6 +108,11 @@ struct SettingsView: View {
         SyncSettings.port = Int(port) ?? 9876
         if !password.isEmpty { SyncSettings.setPassword(password) }
         SyncSettings.useTls = useTls   // clears the pin when turned off (see SyncSettings)
+        // Apply a QR-scanned pin after useTls (whose didSet would otherwise clear it).
+        if useTls && !scannedFingerprint.isEmpty {
+            SyncSettings.certFingerprint = scannedFingerprint
+            certFingerprint = scannedFingerprint
+        }
         SyncSettings.autoDownload = autoDownload
         if syncEnabled { sync.restart() } else { sync.stop() }
         dismiss()

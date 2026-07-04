@@ -25,3 +25,6 @@ server/*.toml
 
 # Local design scratch (mockups, generators, preview renders)
 mockups/
+
+# Play feature-graphic alternates (regenerable via play/gen_assets.py)
+play/feature_alt_*.png

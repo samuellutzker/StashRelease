@@ -11,7 +11,9 @@ interface StashDao {
     @Query("SELECT * FROM stash_items WHERE type = :type ORDER BY isPinned DESC, createdAt DESC")
     fun getByType(type: String): LiveData<List<StashItem>>
 
-    @Query("SELECT * FROM stash_items WHERE title LIKE '%' || :query || '%' OR originalFilename LIKE '%' || :query || '%' OR (type != 'file' AND content LIKE '%' || :query || '%') ORDER BY isPinned DESC, createdAt DESC")
+    // ESCAPE '\' + the caller escaping % _ \ in `query` (see StashRepository) makes those literal,
+    // so a search for "50%" or "a_b" matches text, not LIKE wildcards.
+    @Query("SELECT * FROM stash_items WHERE title LIKE '%' || :query || '%' ESCAPE '\\' OR originalFilename LIKE '%' || :query || '%' ESCAPE '\\' OR (type != 'file' AND content LIKE '%' || :query || '%' ESCAPE '\\') ORDER BY isPinned DESC, createdAt DESC")
     fun search(query: String): LiveData<List<StashItem>>
 
     @Query("SELECT * FROM stash_items WHERE id = :id")
@@ -57,6 +59,22 @@ interface StashDao {
     @Query("UPDATE stash_items SET serverHasFile = :present WHERE syncId = :syncId")
     suspend fun setServerHasFile(syncId: String, present: Boolean)
 
+    // Server-fetched media became available for a link item: record its mime (video/* vs audio/*)
+    // and that the server holds it, so the detail view can offer "Download to device". content (URL)
+    // is left untouched; updatedAt is NOT bumped (this isn't a user edit).
+    @Query("UPDATE stash_items SET mimeType = :mimeType, serverHasFile = 1 WHERE syncId = :syncId AND type = 'link'")
+    suspend fun markLinkMediaReady(syncId: String, mimeType: String)
+
+    // The user pulled a link item's media to this device: store the local path + size + the real media
+    // mime (the link may still carry text/plain from when the URL was shared). content stays the URL.
+    @Query("UPDATE stash_items SET mediaLocalPath = :path, fileSize = :fileSize, mimeType = :mimeType, removedLocally = 0 WHERE syncId = :syncId AND type = 'link'")
+    suspend fun setMediaLocalPath(syncId: String, path: String, fileSize: Long, mimeType: String)
+
+    // "Remove locally only" for a link: drop the downloaded media (path + poster) but keep the link
+    // (content = URL) and its server copy, so it reverts to the "Download to device" state.
+    @Query("UPDATE stash_items SET mediaLocalPath = '', thumbnailPath = '' WHERE id = :id AND type = 'link'")
+    suspend fun removeLinkLocalMedia(id: Long)
+
     @Query("UPDATE stash_items SET content = :content, title = :title, updatedAt = :updatedAt WHERE id = :id")
     suspend fun updateEdited(id: Long, content: String, title: String, updatedAt: Long)
 
@@ -76,6 +94,6 @@ interface StashDao {
     @Query("SELECT * FROM stash_items WHERE (fileLocal = 1 OR type IN ('link','text')) AND type = :type ORDER BY isPinned DESC, createdAt DESC")
     fun getLocalOnlyByType(type: String): LiveData<List<StashItem>>
 
-    @Query("SELECT * FROM stash_items WHERE (fileLocal = 1 OR type IN ('link','text')) AND (title LIKE '%' || :query || '%' OR originalFilename LIKE '%' || :query || '%' OR (type != 'file' AND content LIKE '%' || :query || '%')) ORDER BY isPinned DESC, createdAt DESC")
+    @Query("SELECT * FROM stash_items WHERE (fileLocal = 1 OR type IN ('link','text')) AND (title LIKE '%' || :query || '%' ESCAPE '\\' OR originalFilename LIKE '%' || :query || '%' ESCAPE '\\' OR (type != 'file' AND content LIKE '%' || :query || '%' ESCAPE '\\')) ORDER BY isPinned DESC, createdAt DESC")
     fun searchLocalOnly(query: String): LiveData<List<StashItem>>
 }

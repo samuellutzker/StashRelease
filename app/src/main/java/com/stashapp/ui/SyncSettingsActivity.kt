@@ -90,11 +90,20 @@ class SyncSettingsActivity : AppCompatActivity() {
             val host = uri.host ?: run { tvStatus.text = "Invalid QR: missing host"; return }
             val port = if (uri.port > 0) uri.port else 9876
             val tls = uri.getQueryParameter("tls") == "1"
+            val fp = uri.getQueryParameter("fp")?.trim().orEmpty()
             etHost.setText(host)
             etPort.setText(port.toString())
             cbUseTls.isChecked = tls
             switchEnabled.isChecked = true
-            tvStatus.text = "QR scanned — enter password and save"
+            // Pin the server's TLS fingerprint carried out-of-band in the QR, so the very first
+            // connect is verified against it instead of falling back to blind trust-on-first-use
+            // (which a first-connect MITM could exploit).
+            if (tls && fp.isNotEmpty()) {
+                SyncSettings.setCertFingerprint(this, fp)
+                tvStatus.text = "QR scanned — certificate pinned. Enter password and save"
+            } else {
+                tvStatus.text = "QR scanned — enter password and save"
+            }
         } catch (e: Exception) {
             tvStatus.text = "Invalid QR code"
         }

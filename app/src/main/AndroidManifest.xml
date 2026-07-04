@@ -4,9 +4,9 @@
 
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
-    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
-    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
-    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <!-- No READ_MEDIA_* permissions: Stash receives media only via ACTION_SEND / ACTION_VIEW,
+         which grant per-URI read access. It never browses MediaStore, so broad media access
+         is unnecessary (and Google's Photos & Videos policy requires dropping it). -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
@@ -105,6 +105,7 @@
         <activity
             android:name=".ui.ViewItemActivity"
             android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout"
             android:parentActivityName=".ui.MainActivity" />
 
         <!-- Sync settings -->

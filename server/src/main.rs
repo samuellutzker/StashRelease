@@ -3,6 +3,7 @@ mod config;
 mod constants;
 mod db;
 mod hash;
+mod media;
 mod mirror;
 mod protocol;
 mod ratelimit;
@@ -89,10 +90,27 @@ fn cmd_set_password(config_path: &str, password: &str) {
     } else {
         Config::default()
     };
-    cfg.password_hash = Some(hash.clone());
+    cfg.password_hash = Some(hash);
     match Config::save(config_path, &cfg) {
-        Ok(_) => info!("Password hash saved to '{}'. Hash: {}", config_path, hash),
+        Ok(_) => info!("Password hash saved to '{}'.", config_path),
         Err(e) => error!("Error saving config: {e}"),
+    }
+}
+
+/// Expand a leading `~` / `~/…` in a path to `$HOME`. The shell does not tilde-expand `~` inside a
+/// command argument like `--data-dir=~/stash-data` (only in variable assignments), so without this a
+/// literal directory named `~` would be created. `~user` is not handled.
+fn expand_tilde(path: &str) -> String {
+    expand_tilde_with(path, std::env::var("HOME").ok().as_deref())
+}
+
+fn expand_tilde_with(path: &str, home: Option<&str>) -> String {
+    match home {
+        Some(h) if path == "~" => h.to_string(),
+        Some(h) if path.starts_with("~/") => {
+            format!("{}/{}", h.trim_end_matches('/'), &path[2..])
+        }
+        _ => path.to_string(),
     }
 }
 
@@ -132,9 +150,11 @@ async fn cmd_run(
         std::process::exit(1);
     }
 
-    let data_dir = data_dir_override
-        .or(file_cfg.data_dir)
-        .unwrap_or_else(|| "./data".to_string());
+    let data_dir = expand_tilde(
+        &data_dir_override
+            .or(file_cfg.data_dir)
+            .unwrap_or_else(|| "./data".to_string()),
+    );
     let max_file_size_mb = file_cfg.max_file_size_mb.unwrap_or(2048);
     let web_bind = file_cfg
         .web_bind
@@ -153,13 +173,18 @@ async fn cmd_run(
 
     // Optional TLS for the sync WebSocket (wss://).
     let tls = match file_cfg.tls.as_ref().filter(|t| t.enabled) {
-        Some(t) => match tls::load(&data_dir, t.cert_path.as_deref(), t.key_path.as_deref()) {
-            Ok(t) => Some(Arc::new(t)),
-            Err(e) => {
-                error!("TLS enabled but failed to initialise: {e:#}");
-                std::process::exit(1);
+        Some(t) => {
+            // Expand a leading ~ in user-supplied cert/key paths, same as data_dir.
+            let cert_path = t.cert_path.as_deref().map(expand_tilde);
+            let key_path = t.key_path.as_deref().map(expand_tilde);
+            match tls::load(&data_dir, cert_path.as_deref(), key_path.as_deref()) {
+                Ok(t) => Some(Arc::new(t)),
+                Err(e) => {
+                    error!("TLS enabled but failed to initialise: {e:#}");
+                    std::process::exit(1);
+                }
             }
-        },
+        }
         None => None,
     };
 
@@ -240,9 +265,12 @@ async fn cmd_run(
             let listener = tokio::net::TcpListener::bind(web_addr)
                 .await
                 .expect("cannot bind web UI listener");
-            axum::serve(listener, app)
-                .await
-                .expect("web UI server error");
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .expect("web UI server error");
         });
     }
 
@@ -663,5 +691,34 @@ mod sync_tests {
             file_path(&main, &id).exists(),
             "large text file must exist on disk"
         );
+    }
+}
+
+#[cfg(test)]
+mod tilde_tests {
+    use super::expand_tilde_with;
+
+    #[test]
+    fn expands_leading_tilde() {
+        assert_eq!(expand_tilde_with("~", Some("/home/sam")), "/home/sam");
+        assert_eq!(
+            expand_tilde_with("~/stash-data", Some("/home/sam")),
+            "/home/sam/stash-data"
+        );
+        // Trailing slash on HOME must not double up.
+        assert_eq!(expand_tilde_with("~/x", Some("/home/sam/")), "/home/sam/x");
+    }
+
+    #[test]
+    fn leaves_other_paths_untouched() {
+        assert_eq!(
+            expand_tilde_with("/abs/path", Some("/home/sam")),
+            "/abs/path"
+        );
+        assert_eq!(expand_tilde_with("./data", Some("/home/sam")), "./data");
+        // ~user is not handled — left as-is.
+        assert_eq!(expand_tilde_with("~bob/x", Some("/home/sam")), "~bob/x");
+        // No HOME → leave the tilde alone rather than guess.
+        assert_eq!(expand_tilde_with("~/x", None), "~/x");
     }
 }
