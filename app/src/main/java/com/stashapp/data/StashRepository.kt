@@ -26,8 +26,10 @@ class StashRepository(private val dao: StashDao, private val pendingDao: Pending
     suspend fun removeLinkLocalMedia(id: Long) = dao.removeLinkLocalMedia(id)
 
     suspend fun updateEdited(id: Long, content: String, title: String, updatedAt: Long) = dao.updateEdited(id, content, title, updatedAt)
-    suspend fun applyRemoteEdit(syncId: String, title: String, content: String, isPinned: Boolean, updatedAt: Long) =
-        dao.applyRemoteEdit(syncId, title, content, isPinned, updatedAt)
+    suspend fun applyRemoteEdit(e: com.stashapp.sync.core.RemoteEdit) =
+        dao.applyRemoteEdit(
+            e.syncId, e.title, e.content, e.isPinned, e.updatedAt, e.mimeType, e.fileHash, e.serverHasFile
+        )
     suspend fun updateThumbnailPath(id: Long, path: String) = dao.updateThumbnailPath(id, path)
     suspend fun setCloudOnly(id: Long) = dao.setCloudOnly(id)
     fun getLocalOnly() = dao.getLocalOnly()

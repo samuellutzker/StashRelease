@@ -94,6 +94,7 @@ class StashAdapter(
         val tvDate: TextView = view.findViewById(R.id.tvDate)
         val tvSize: TextView = view.findViewById(R.id.tvSize)
         val tvCloudBadge: TextView = view.findViewById(R.id.tvCloudBadge)
+        val tvMediaBadge: TextView = view.findViewById(R.id.tvMediaBadge)
         val checkbox: CheckBox = view.findViewById(R.id.checkbox)
         val progressBar: ProgressBar = view.findViewById(R.id.progressBar)
         val tvTransferFailed: TextView = view.findViewById(R.id.tvTransferFailed)
@@ -232,6 +233,18 @@ class StashAdapter(
         // Cloud badge: shown for cloud items without local file
         holder.tvCloudBadge.visibility =
             if (item.source == "cloud" && !item.fileLocal) View.VISIBLE else View.GONE
+
+        // Media-attached badge: a link whose media the server fetched (serverHasFile) or that was
+        // pulled to this device (mediaLocalPath). ▶ for video, ♪ for audio — discrete, so at a
+        // glance you can tell a bare link from one with downloaded media without opening it.
+        val linkHasMedia = item.type == "link" &&
+            (item.serverHasFile || item.mediaLocalPath.isNotBlank())
+        if (linkHasMedia) {
+            holder.tvMediaBadge.text = if (item.mimeType.startsWith("audio/")) "♪" else "▶"
+            holder.tvMediaBadge.visibility = View.VISIBLE
+        } else {
+            holder.tvMediaBadge.visibility = View.GONE
+        }
 
         // Progress bar: upload or download in progress
         bindProgressBar(holder, item)

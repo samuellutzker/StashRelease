@@ -2,131 +2,213 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#1A237E">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Stash">
+<meta name="application-name" content="Stash">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
 <title>Stash</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 108 108'><defs><linearGradient id='g' x1='0' y1='26' x2='0' y2='67' gradientUnits='userSpaceOnUse'><stop offset='0' stop-color='%23FFC246'/><stop offset='1' stop-color='%23FF8F00'/></linearGradient></defs><rect width='108' height='108' rx='16' fill='%231A237E'/><path fill='url(%23g)' d='M47,26 L61,26 L61,46 L69,46 L54,67 L39,46 L47,46 Z'/><path fill='none' stroke='%23FFFFFF' stroke-width='6' stroke-linecap='round' stroke-linejoin='round' d='M38,69 L44,81 L64,81 L70,69'/></svg>">
 <style>
-*{margin:0;padding:0;box-sizing:border-box}
+/* Stash web UI — mirrors the Android app's Material theme (app/src/main/res/values/colors.xml,
+   layouts activity_main / item_stash / item_header / activity_view_item). Light theme only,
+   like the app. Phone: a single list like the app; wider screens: the same cards in a grid. */
 :root{
-  --bg:#0f0f17;--surface:#1a1a2e;--surface2:#252540;--border:#2e2e50;
-  --text:#e0e0f0;--dim:#7878a0;--accent:#FF8F00;--accent-h:#FFB300;
-  --danger:#e05060;
+  --primary:#1A237E;--primary-dark:#0D1452;--accent:#FF8F00;
+  --bg:#F3F4F8;--surface:#FFFFFF;--text:#1A1A2E;--dim:#6B6F88;--divider:#E8EAED;--selected:#E8EAF6;
+  --danger:#D32F2F;
+  --sync-ok:#4CAF50;--sync-wait:#FFC107;--sync-off:#F44336;--sync-disabled:#9E9E9E;
   --c-link:#1976D2;--c-image:#7B1FA2;--c-video:#C62828;--c-audio:#00838F;
   --c-document:#E65100;--c-text:#2E7D32;--c-archive:#4527A0;
   --c-apk:#558B2F;--c-contact:#00695C;--c-other:#546E7A;
+  --shadow-1:0 1px 3px rgba(26,35,126,.10),0 1px 2px rgba(0,0,0,.06);
+  --shadow-2:0 4px 14px rgba(26,35,126,.16);
+  --maxw:1120px;
+  color-scheme:light;
 }
-body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:var(--bg);color:var(--text);min-height:100vh}
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:Roboto,-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(--text);min-height:100vh;-webkit-tap-highlight-color:transparent}
+button{font-family:inherit}
+code{font-family:ui-monospace,'Roboto Mono',monospace;font-size:.92em}
+
+/* Per-type accent: set --tc on anything typed (cards, chips, detail icon). */
+.t-link{--tc:var(--c-link)}.t-image{--tc:var(--c-image)}.t-video{--tc:var(--c-video)}.t-audio{--tc:var(--c-audio)}
+.t-document{--tc:var(--c-document)}.t-text{--tc:var(--c-text)}.t-archive{--tc:var(--c-archive)}
+.t-apk{--tc:var(--c-apk)}.t-contact{--tc:var(--c-contact)}.t-other{--tc:var(--c-other)}
+
+/* ── Buttons (MaterialButton, cornerRadius 26dp) ── */
+.btn-primary,.sbtn,.mbtn{border-radius:26px;font-size:14px;font-weight:500;letter-spacing:.02em;cursor:pointer;transition:background .15s,box-shadow .15s,opacity .15s;border:1px solid transparent}
+.btn-primary,.sbtn,.mbtn.pri,.mbtn.lnk{background:var(--primary);color:#fff;box-shadow:var(--shadow-1)}
+.btn-primary:hover,.sbtn:hover,.mbtn.pri:hover,.mbtn.lnk:hover{background:#283593}
+.btn-primary:disabled{opacity:.6;cursor:default}
+.mbtn.neu,.sbtn.outline{background:var(--surface);color:var(--primary);border-color:var(--primary);box-shadow:none}
+.mbtn.neu:hover,.sbtn.outline:hover{background:var(--selected)}
+.mbtn.del{background:var(--surface);color:var(--danger);border-color:var(--danger)}
+.mbtn.del:hover{background:#FDECEA}
+.mbtn:disabled{opacity:.5;cursor:default}
+
+/* ── Inputs ── */
+label{display:block;font-size:13px;color:var(--dim);margin-bottom:6px}
+input[type=password],input[type=text],.mfield{width:100%;padding:12px 14px;background:var(--surface);border:1px solid #C5CAE0;border-radius:10px;color:var(--text);font-size:15px;font-family:inherit;outline:none;transition:border-color .15s,box-shadow .15s}
+input[type=password]:focus,input[type=text]:focus,.mfield:focus{border-color:var(--primary);box-shadow:0 0 0 3px rgba(26,35,126,.12)}
+input[type=checkbox]{accent-color:var(--primary);width:18px;height:18px}
 
 /* ── Login ── */
-#login{display:flex;align-items:center;justify-content:center;min-height:100vh;padding:16px}
-.lcard{background:var(--surface);border-radius:16px;padding:36px;width:100%;max-width:360px;box-shadow:0 8px 40px rgba(0,0,0,.5)}
-.lcard h1{font-size:26px;margin-bottom:6px}
-.lcard p{color:var(--dim);margin-bottom:28px;font-size:14px}
-label{display:block;font-size:13px;color:var(--dim);margin-bottom:5px}
-input[type=password],input[type=text]{width:100%;padding:11px 14px;background:var(--bg);border:1px solid var(--border);border-radius:8px;color:var(--text);font-size:15px;outline:none;transition:border-color .2s}
-input:focus{border-color:var(--accent)}
-.ibg{margin-bottom:16px}
-.btn-primary{width:100%;padding:12px;background:var(--accent);color:#fff;border:none;border-radius:8px;font-size:15px;font-weight:600;cursor:pointer;margin-top:4px;transition:background .2s}
-.btn-primary:hover{background:var(--accent-h)}
-.btn-primary:disabled{opacity:.6;cursor:default}
-.err{color:var(--danger);font-size:13px;margin-top:10px;display:none}
+#login{display:flex;align-items:center;justify-content:center;min-height:100vh;padding:16px;background:linear-gradient(180deg,var(--primary) 0,var(--primary) 38vh,var(--bg) 38vh)}
+.lcard{background:var(--surface);border-radius:18px;padding:32px 28px;width:100%;max-width:380px;box-shadow:var(--shadow-2)}
+.lcard h1{font-size:26px;font-weight:700;margin-bottom:6px;color:var(--text)}
+.lcard p{color:var(--dim);margin-bottom:24px;font-size:14px}
+.ibg{margin-bottom:18px}
+.btn-primary{width:100%;padding:13px}
+.err{color:var(--danger);font-size:13px;margin-top:12px;display:none}
 
-/* ── App ── */
+/* ── App shell ── */
 #app{display:none;flex-direction:column;min-height:100vh}
 #app.on{display:flex}
 
-/* Header */
-.hdr{background:var(--surface);border-bottom:1px solid var(--border);height:56px;display:flex;align-items:center;gap:10px;padding:0 16px;position:sticky;top:0;z-index:50;box-shadow:0 2px 8px rgba(0,0,0,.25)}
-.connstat{font-size:12px;color:var(--dim);background:var(--surface2);border:1px solid var(--border);border-radius:20px;padding:4px 10px;white-space:nowrap;display:flex;align-items:center;gap:6px}
-.connstat .dot{width:8px;height:8px;border-radius:50%;background:var(--dim);flex-shrink:0}
-.connstat.live .dot{background:#3fbf6f}
-@media(max-width:480px){.connstat .lbl{display:none}}
-.logo{font-size:18px;font-weight:700;color:var(--accent-h);white-space:nowrap;margin-right:4px}
-.srch{flex:1;position:relative}
-.srch input{width:100%;padding:7px 12px 7px 34px;background:var(--surface2);border:1px solid var(--border);border-radius:20px;color:var(--text);font-size:13px;outline:none}
-.srch input:focus{border-color:var(--accent)}
-.srch::before{content:'🔍';position:absolute;left:10px;top:50%;transform:translateY(-50%);font-size:13px;pointer-events:none}
-.hbtn{background:none;border:none;color:var(--dim);cursor:pointer;font-size:18px;padding:6px;border-radius:8px;line-height:1;transition:background .15s,color .15s}
-.hbtn:hover{background:var(--surface2);color:var(--text)}
+/* App bar: indigo toolbar + filter chips (AppBarLayout, elevation 4dp) */
+.appbar{background:var(--primary);color:#fff;position:sticky;top:0;z-index:50;box-shadow:0 2px 6px rgba(0,0,0,.25);padding-top:env(safe-area-inset-top)}
+.appbar-in{max-width:var(--maxw);margin:0 auto}
+.hdr{height:56px;display:flex;align-items:center;gap:8px;padding:0 8px 0 16px}
+.logo{display:flex;align-items:center;gap:10px;font-size:22px;font-weight:700;letter-spacing:.02em;color:#fff;white-space:nowrap;cursor:pointer;margin-right:6px}
+.logo svg{border-radius:50%;box-shadow:0 0 0 2px rgba(255,255,255,.18)}
+.srch{flex:1;position:relative;min-width:0;max-width:520px;margin-left:auto}
+.srch input{padding:8px 14px 8px 38px;background:rgba(255,255,255,.14);border:1px solid transparent;border-radius:22px;color:#fff;font-size:14px}
+.srch input::placeholder{color:rgba(255,255,255,.7)}
+.srch input:focus{background:#fff;color:var(--text);border-color:#fff;box-shadow:none}
+.srch input:focus::placeholder{color:var(--dim)}
+.srch svg{position:absolute;left:12px;top:50%;transform:translateY(-50%);width:18px;height:18px;fill:rgba(255,255,255,.8);pointer-events:none}
+.srch input:focus+svg{fill:var(--dim)}
+.hbtn{background:none;border:none;color:#fff;cursor:pointer;width:40px;height:40px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;transition:background .15s}
+.hbtn:hover{background:rgba(255,255,255,.14)}
+.hbtn svg{width:24px;height:24px;fill:currentColor}
+.hbtn.install{width:auto;height:32px;padding:0 14px;border-radius:16px;border:1px solid rgba(255,255,255,.6);font-size:13px;font-weight:500}
+.connstat{font-size:12px;color:#fff;background:rgba(255,255,255,.14);border-radius:16px;padding:5px 10px;white-space:nowrap;display:flex;align-items:center;gap:6px;flex-shrink:0}
+.connstat .dot{width:9px;height:9px;border-radius:50%;background:var(--sync-disabled);flex-shrink:0}
+.connstat.live .dot{background:var(--sync-ok)}
+.connstat.off .dot{background:var(--sync-off)}
+.connstat.off{background:rgba(244,67,54,.22)}
+@media(max-width:600px){.connstat .lbl{display:none}.connstat.off .lbl,.connstat.pend .lbl{display:inline}.connstat{padding:5px 8px}}
 
-/* Filters */
-.filters{padding:10px 16px;display:flex;gap:6px;overflow-x:auto;background:var(--surface);border-bottom:1px solid var(--border);scrollbar-width:none}
+/* Filter chips (Material Chip: navy "All", type chips outlined in their accent, filled when on) */
+.filters{display:flex;gap:8px;overflow-x:auto;padding:2px 12px 10px;scrollbar-width:none}
 .filters::-webkit-scrollbar{display:none}
-.chip{padding:4px 13px;border-radius:14px;border:1px solid var(--border);background:transparent;color:var(--dim);font-size:12px;cursor:pointer;white-space:nowrap;transition:all .15s}
-.chip.on{background:var(--accent);border-color:var(--accent);color:#fff}
-.chip:hover:not(.on){border-color:var(--accent);color:var(--text)}
+.chip{--tc:var(--primary);flex-shrink:0;height:32px;padding:0 14px;border-radius:16px;border:2px solid var(--tc);background:var(--surface);color:var(--tc);font-size:14px;font-weight:500;cursor:pointer;white-space:nowrap;transition:background .15s,color .15s}
+.chip[data-t=""]{border-width:1.5px}
+.chip.on{background:var(--tc);color:#fff}
+.chip[data-t=""].on{background:var(--primary);border-color:#fff}
+.chip[data-t=link]{--tc:var(--c-link)}.chip[data-t=text]{--tc:var(--c-text)}.chip[data-t=image]{--tc:var(--c-image)}
+.chip[data-t=video]{--tc:var(--c-video)}.chip[data-t=audio]{--tc:var(--c-audio)}.chip[data-t=document]{--tc:var(--c-document)}
+.chip[data-t=archive]{--tc:var(--c-archive)}.chip[data-t=apk]{--tc:var(--c-apk)}.chip[data-t=contact]{--tc:var(--c-contact)}
+.chip[data-t=other]{--tc:var(--c-other)}
 
-/* Upload progress bar */
-.upbar{display:none;align-items:center;gap:10px;padding:8px 16px;background:var(--accent);color:#fff;font-size:13px;font-weight:500}
+/* Upload progress */
+.upbar{display:none;align-items:center;gap:10px;padding:9px 16px;background:var(--primary-dark);color:#fff;font-size:13px;font-weight:500}
 .upbar.on{display:flex}
 .upbar.err{background:var(--danger)}
 
-/* Main area */
-.main{flex:1;padding:16px}
-.count{color:var(--dim);font-size:12px;margin-bottom:14px}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:10px}
+/* ── List ── */
+.main{flex:1;width:100%;max-width:var(--maxw);margin:0 auto;padding:8px 12px 104px}
+.grid{display:grid;grid-template-columns:1fr;gap:16px 16px}
+@media(min-width:760px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.main{padding:12px 20px 104px}}
+@media(min-width:1100px){.grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+/* Section header (item_header.xml: 12sp bold caps, letterSpacing .08, secondary colour) */
+.ghead{grid-column:1/-1;padding:14px 4px 0;font-size:12px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--dim)}
+.ghead:first-child{padding-top:8px}
 
-/* Cards */
-.card{background:var(--surface);border-radius:10px;padding:12px 14px;cursor:pointer;transition:transform .15s,box-shadow .15s;display:flex;gap:11px;align-items:flex-start;position:relative;overflow:hidden}
-.card:hover{transform:translateY(-2px);box-shadow:0 4px 18px rgba(0,0,0,.35)}
-.card::before{content:'';position:absolute;left:0;top:0;bottom:0;width:3px;border-radius:10px 0 0 10px}
-.card.t-link::before{background:var(--c-link)}.card.t-image::before{background:var(--c-image)}
-.card.t-video::before{background:var(--c-video)}.card.t-audio::before{background:var(--c-audio)}
-.card.t-document::before{background:var(--c-document)}.card.t-text::before{background:var(--c-text)}
-.card.t-archive::before{background:var(--c-archive)}.card.t-apk::before{background:var(--c-apk)}
-.card.t-contact::before{background:var(--c-contact)}.card.t-other::before{background:var(--c-other)}
-.card-thumb{width:44px;height:44px;border-radius:6px;object-fit:cover;flex-shrink:0}
-.card-icon{width:44px;height:44px;display:flex;align-items:center;justify-content:center;font-size:26px;flex-shrink:0}
+/* Card (item_stash.xml: radius 18dp, elevation 1dp, stripe + 56dp tinted tile) */
+.card{background:var(--surface);border-radius:18px;box-shadow:var(--shadow-1);cursor:pointer;display:flex;align-items:center;min-height:76px;padding:10px 12px 10px 8px;gap:10px;transition:box-shadow .15s,transform .15s;position:relative;overflow:hidden}
+.card:hover{box-shadow:var(--shadow-2)}
+.card:active{transform:scale(.995)}
+.card-stripe{width:4px;align-self:stretch;margin:6px 0;border-radius:2px;background:var(--tc);flex-shrink:0}
+.card-tile{width:56px;height:56px;border-radius:12px;background:color-mix(in srgb,var(--tc) 14%,#fff);display:flex;align-items:center;justify-content:center;font-size:24px;flex-shrink:0;overflow:hidden}
+.card-tile img{width:100%;height:100%;object-fit:cover}
 .card-body{flex:1;min-width:0}
-.card-title{font-size:13px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:3px}
-.card-sub{font-size:11px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:5px}
-.card-foot{display:flex;gap:7px;align-items:center}
-.card-date{font-size:11px;color:var(--dim)}
-.badge{font-size:10px;background:rgba(33,150,243,.18);color:#64b5f6;padding:1px 6px;border-radius:8px}
-.pinned{font-size:10px}
+.card-title{font-size:14px;font-weight:700;color:var(--text);line-height:1.3;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word}
+.card-sub{font-size:12px;color:var(--dim);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.card-foot{display:flex;gap:6px;align-items:center;margin-top:4px;color:var(--dim);font-size:11px;flex-wrap:wrap}
+.card-date{margin-right:auto}
+.badge{font-size:11px;padding:1px 8px;border-radius:10px;background:var(--selected);color:var(--primary);font-weight:500}
+.badge.pend{background:#FFF3E0;color:#E65100}
+.badge.fetch{background:#F3E5F5;color:#7B1FA2}
+.media-badge,.cloud{font-size:12px;color:var(--dim);line-height:1}
 
-/* Empty / loading */
-.empty,.loading{text-align:center;padding:60px 20px;color:var(--dim)}
-.empty .ico{font-size:44px;margin-bottom:10px}
-.empty h3{font-size:16px;margin-bottom:6px;color:var(--text)}
+/* Empty state (bg_empty_gradient + bg_icon_medallion) */
+.empty,.loading{grid-column:1/-1;text-align:center;padding:56px 24px;color:var(--dim)}
+.empty{border-radius:18px;background:linear-gradient(180deg,#fff,var(--selected));margin-top:8px}
+.medal{width:140px;height:140px;border-radius:50%;background:var(--selected);box-shadow:0 0 0 10px #fff;margin:0 auto 28px;display:flex;align-items:center;justify-content:center;font-size:52px}
+.empty h3{font-size:20px;font-weight:700;color:var(--text);margin-bottom:10px}
+.empty p{font-size:14px;line-height:1.5;max-width:320px;margin:0 auto}
 
-/* Modal */
-.overlay{position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:200;display:none;align-items:flex-end;justify-content:center}
+/* Floating action button (fabNewNote: navy, 56dp, bottom|end 20dp) */
+.fab{position:fixed;right:max(20px,calc((100vw - var(--maxw))/2 + 20px));bottom:calc(20px + env(safe-area-inset-bottom));width:56px;height:56px;border-radius:16px;border:none;background:var(--primary);color:#fff;box-shadow:0 3px 8px rgba(0,0,0,.3);cursor:pointer;display:flex;align-items:center;justify-content:center;z-index:60;transition:background .15s,box-shadow .15s}
+.fab:hover{background:#283593;box-shadow:0 6px 14px rgba(0,0,0,.3)}
+.fab svg{width:26px;height:26px;fill:currentColor}
+#settings.on~.fab,body:has(#settings.on) .fab{display:none}
+/* Settings is its own screen in the app: no search or filter chips there. */
+#app:has(#settings.on) .filters,#app:has(#settings.on) .srch{display:none}
+@media(min-width:1100px){.filters{flex-wrap:wrap;overflow:visible}}
+
+/* ── Detail sheet / dialog ── */
+.overlay{position:fixed;inset:0;background:rgba(13,20,82,.45);z-index:200;display:none;align-items:flex-end;justify-content:center}
 .overlay.on{display:flex}
-@media(min-width:600px){.overlay{align-items:center}}
-.modal{background:var(--surface);border-radius:20px 20px 0 0;padding:22px;width:100%;max-width:520px;max-height:92vh;overflow-y:auto}
-@media(min-width:600px){.modal{border-radius:20px}}
-.mhdr{display:flex;align-items:center;gap:10px;margin-bottom:16px}
-.micon{width:48px;height:48px;border-radius:8px;object-fit:cover;flex-shrink:0}
-.micon.txt{font-size:28px;display:flex;align-items:center;justify-content:center}
-.mtitle{flex:1;font-size:16px;font-weight:600;word-break:break-word}
-.mclose{background:none;border:none;color:var(--dim);cursor:pointer;font-size:22px;padding:2px;line-height:1}
-.mmeta{color:var(--dim);font-size:12px;margin-bottom:14px;display:flex;gap:12px;flex-wrap:wrap}
-.mcontent{background:var(--surface2);border-radius:8px;padding:12px;font-size:13px;line-height:1.6;word-break:break-word;max-height:180px;overflow-y:auto;margin-bottom:14px;white-space:pre-wrap}
+.modal{background:var(--surface);border-radius:24px 24px 0 0;padding:20px 20px calc(20px + env(safe-area-inset-bottom));width:100%;max-width:560px;max-height:92vh;overflow-y:auto;box-shadow:0 -4px 24px rgba(0,0,0,.2)}
+.modal::before{content:'';display:block;width:36px;height:4px;border-radius:2px;background:#D0D3E2;margin:-8px auto 14px}
+@media(min-width:700px){.overlay{align-items:center}.modal{border-radius:24px;padding:24px}.modal::before{display:none}}
+.mhdr{display:flex;align-items:center;gap:12px;margin-bottom:12px}
+.micon{width:56px;height:56px;border-radius:12px;object-fit:cover;flex-shrink:0;background:color-mix(in srgb,var(--tc,var(--primary)) 14%,#fff)}
+.micon.txt{font-size:26px;display:flex;align-items:center;justify-content:center}
+.mtitle{flex:1;font-size:18px;font-weight:700;word-break:break-word;color:var(--text)}
+.mclose{background:none;border:none;color:var(--dim);cursor:pointer;font-size:22px;width:40px;height:40px;border-radius:50%;line-height:1}
+.mclose:hover{background:var(--bg)}
+.mmeta{color:var(--dim);font-size:13px;margin-bottom:14px;display:flex;gap:12px;flex-wrap:wrap}
+.mmedia{margin:0 0 16px}
+.mmedia:empty{display:none}
+.mmedia img{display:block;width:100%;max-height:62vh;object-fit:contain;border-radius:14px;background:var(--bg);cursor:zoom-in}
+.mmedia video{display:block;width:100%;max-height:62vh;border-radius:14px;background:#000}
+.mmedia audio{display:block;width:100%}
+.mmedia .mnote{color:var(--dim);font-size:13px}
+.lightbox{position:fixed;inset:0;z-index:400;background:rgba(0,0,0,.92);display:none;align-items:center;justify-content:center;cursor:zoom-out}
+.lightbox.on{display:flex}
+.lightbox img{max-width:100vw;max-height:100vh;object-fit:contain}
+.mcontent{background:var(--bg);border-radius:12px;padding:14px;font-size:14px;line-height:1.6;word-break:break-word;max-height:220px;overflow-y:auto;margin-bottom:16px;white-space:pre-wrap;color:var(--text)}
 .mactions{display:flex;gap:8px;flex-wrap:wrap}
-.mbtn{flex:1 1 0;min-width:0;text-align:center;white-space:nowrap;padding:9px 18px;border-radius:8px;border:none;font-size:13px;font-weight:500;cursor:pointer;transition:opacity .2s}
-.mbtn:hover{opacity:.82}
-.mbtn.pri{background:var(--accent);color:#fff}
-.mbtn.neu{background:var(--surface2);color:var(--text)}
-.mbtn.lnk{background:rgba(33,150,243,.2);color:#64b5f6}
-.mbtn.del{background:var(--danger);color:#fff}
+.mbtn{flex:1 1 auto;min-width:calc(33.3% - 6px);text-align:center;white-space:nowrap;padding:10px 16px}
+.mfield{margin-bottom:12px}
+textarea.mfield{min-height:130px;resize:vertical;line-height:1.5}
+.mlabel{display:block;font-size:12px;color:var(--dim);margin-bottom:6px;font-weight:500}
 
-/* Settings */
-#settings{display:none;padding:16px;max-width:520px;margin:0 auto}
+/* ── Settings ── */
+#settings{display:none;padding:16px 12px 40px;width:100%;max-width:640px;margin:0 auto}
 #settings.on{display:block}
-#settings h2{font-size:20px;margin-bottom:20px}
-.sec{background:var(--surface);border-radius:10px;padding:18px;margin-bottom:14px}
-.sec h3{font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.06em;margin-bottom:14px}
-.srow{margin-bottom:12px}
-.srow label{display:block;font-size:13px;margin-bottom:5px}
-.srow input{width:100%;padding:9px 13px;background:var(--surface2);border:1px solid var(--border);border-radius:8px;color:var(--text);font-size:13px;outline:none}
-.srow input:focus{border-color:var(--accent)}
-.snote{font-size:11px;color:var(--dim);margin-top:3px}
-.sbtn{padding:9px 20px;background:var(--accent);color:#fff;border:none;border-radius:8px;font-size:13px;font-weight:600;cursor:pointer;transition:background .2s}
-.sbtn:hover{background:var(--accent-h)}
-.sstatus{font-size:12px;margin-top:8px}
-.back{background:none;border:none;color:var(--dim);cursor:pointer;font-size:13px;display:flex;align-items:center;gap:5px;margin-bottom:18px;padding:4px 0}
-.back:hover{color:var(--text)}
+#settings h2{font-size:22px;font-weight:700;margin-bottom:16px;color:var(--text)}
+.sec{background:var(--surface);border-radius:18px;padding:20px;margin-bottom:14px;box-shadow:var(--shadow-1)}
+.sec h3{font-size:12px;font-weight:700;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin-bottom:14px}
+.srow{margin-bottom:14px}
+.srow label{font-size:13px;color:var(--text);margin-bottom:6px}
+.srow input{font-size:14px;padding:10px 13px}
+.snote{font-size:12px;color:var(--dim);margin-top:4px;line-height:1.5}
+.sbtn{padding:10px 22px;margin-right:6px}
+.sstatus{font-size:13px;margin-top:10px}
+.back{background:none;border:none;color:var(--primary);cursor:pointer;font-size:14px;font-weight:500;display:inline-flex;align-items:center;gap:6px;margin-bottom:14px;padding:6px 2px}
+.tokenbox{font-family:ui-monospace,monospace;font-size:12px;word-break:break-all;background:var(--bg);border:1px solid var(--divider);border-radius:10px;padding:10px;margin:8px 0;user-select:all}
+.warnbox{background:#FFF3E0;border:1px solid #FFCC80;color:#8A4B00;border-radius:12px;padding:12px;font-size:13px;margin-bottom:12px;line-height:1.5}
+
+/* Info bar (install hint) */
+.infobar{display:flex;align-items:flex-start;gap:10px;max-width:var(--maxw);width:calc(100% - 24px);margin:12px auto 0;background:#FFF3E0;border:1px solid #FFCC80;color:#7A4100;border-radius:14px;padding:12px 8px 12px 14px;font-size:13px;line-height:1.5}
+.infobar span{flex:1}
+.infobar-x{background:none;border:none;color:#7A4100;font-size:16px;width:32px;height:32px;border-radius:50%;cursor:pointer;flex-shrink:0}
+.infobar-x:hover{background:rgba(0,0,0,.06)}
+
+/* Snackbar */
+.toast{position:fixed;left:50%;bottom:calc(92px + env(safe-area-inset-bottom));transform:translateX(-50%) translateY(16px);background:#323232;color:#fff;padding:12px 18px;border-radius:8px;font-size:14px;opacity:0;pointer-events:none;transition:opacity .2s,transform .2s;z-index:300;max-width:min(92vw,560px);text-align:center;box-shadow:0 3px 10px rgba(0,0,0,.3)}
+.toast.on{opacity:1;transform:translateX(-50%) translateY(0)}
+/* While a sheet is open its buttons sit at the bottom: show toasts at the top instead. */
+body:has(.overlay.on) .toast{bottom:auto;top:calc(16px + env(safe-area-inset-top))}
 </style>
 </head>
 <body>
@@ -134,7 +216,7 @@ input:focus{border-color:var(--accent)}
 <!-- Login -->
 <div id="login">
   <div class="lcard">
-    <h1 style="display:flex;align-items:center;gap:10px"><svg width="34" height="34" viewBox="0 0 108 108" xmlns="http://www.w3.org/2000/svg" style="border-radius:8px;flex-shrink:0"><defs><linearGradient id="gL" x1="0" y1="26" x2="0" y2="67" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#FFC246"/><stop offset="1" stop-color="#FF8F00"/></linearGradient></defs><rect width="108" height="108" fill="#1A237E"/><path fill="url(#gL)" d="M47,26 L61,26 L61,46 L69,46 L54,67 L39,46 L47,46 Z"/><path fill="none" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" d="M38,69 L44,81 L64,81 L70,69"/></svg>Stash</h1>
+    <h1 style="display:flex;align-items:center;gap:12px"><svg width="44" height="44" viewBox="0 0 108 108" xmlns="http://www.w3.org/2000/svg" style="border-radius:50%;flex-shrink:0"><defs><linearGradient id="gL" x1="0" y1="26" x2="0" y2="67" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#FFC246"/><stop offset="1" stop-color="#FF8F00"/></linearGradient></defs><rect width="108" height="108" fill="#1A237E"/><path fill="url(#gL)" d="M47,26 L61,26 L61,46 L69,46 L54,67 L39,46 L47,46 Z"/><path fill="none" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" d="M38,69 L44,81 L64,81 L70,69"/></svg>Stash</h1>
     <p>Sign in to access your stash</p>
     <div class="ibg">
       <label for="pw">Password</label>
@@ -147,27 +229,40 @@ input:focus{border-color:var(--accent)}
 
 <!-- App -->
 <div id="app">
-  <div class="hdr">
-    <span class="logo" id="brand" title="Home" style="display:flex;align-items:center;gap:8px;cursor:pointer"><svg width="24" height="24" viewBox="0 0 108 108" xmlns="http://www.w3.org/2000/svg" style="border-radius:6px;flex-shrink:0"><defs><linearGradient id="gH" x1="0" y1="26" x2="0" y2="67" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#FFC246"/><stop offset="1" stop-color="#FF8F00"/></linearGradient></defs><rect width="108" height="108" fill="#1A237E"/><path fill="url(#gH)" d="M47,26 L61,26 L61,46 L69,46 L54,67 L39,46 L47,46 Z"/><path fill="none" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" d="M38,69 L44,81 L64,81 L70,69"/></svg>Stash</span>
-    <div class="srch"><input type="text" id="srch" placeholder="Search…"></div>
-    <span class="connstat" id="connstat" title="Connection status"><span class="dot"></span><span class="lbl">—</span></span>
-    <button class="hbtn" id="upload-btn" title="Upload file">⬆️</button>
-    <button class="hbtn" id="settings-btn" title="Settings">⚙️</button>
-    <input type="file" id="upload-input" style="display:none">
-  </div>
+  <header class="appbar">
+   <div class="appbar-in">
+    <div class="hdr">
+      <span class="logo" id="brand" title="Home"><svg width="32" height="32" viewBox="0 0 108 108" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="gH" x1="0" y1="26" x2="0" y2="67" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#FFC246"/><stop offset="1" stop-color="#FF8F00"/></linearGradient></defs><rect width="108" height="108" fill="#1A237E"/><path fill="url(#gH)" d="M47,26 L61,26 L61,46 L69,46 L54,67 L39,46 L47,46 Z"/><path fill="none" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" d="M38,69 L44,81 L64,81 L70,69"/></svg><span>Stash</span></span>
+      <div class="srch"><input type="text" id="srch" placeholder="Search" aria-label="Search"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.5,14h-0.79l-0.28,-0.27C15.41,12.59 16,11.11 16,9.5 16,5.91 13.09,3 9.5,3S3,5.91 3,9.5 5.91,16 9.5,16c1.61,0 3.09,-0.59 4.23,-1.57l0.27,0.28v0.79l5,4.99L20.49,19l-4.99,-5zM9.5,14C7.01,14 5,11.99 5,9.5S7.01,5 9.5,5 14,7.01 14,9.5 11.99,14 9.5,14z"/></svg></div>
+      <span class="connstat" id="connstat" title="Connection status"><span class="dot"></span><span class="lbl">—</span></span>
+      <button class="hbtn install" id="install-btn" title="Install Stash as an app" style="display:none">Install</button>
+      <button class="hbtn" id="upload-btn" title="Upload file" aria-label="Upload file"><svg viewBox="0 0 24 24"><path d="M5,20h14v-2H5v2zM5,10h4v6h6v-6h4l-7,-7 -7,7z"/></svg></button>
+      <button class="hbtn" id="settings-btn" title="Settings" aria-label="Settings"><svg viewBox="0 0 24 24"><path d="M19.14,12.94c0.04,-0.3 0.06,-0.61 0.06,-0.94 0,-0.32 -0.02,-0.64 -0.07,-0.94l2.03,-1.58c0.18,-0.14 0.23,-0.41 0.12,-0.61l-1.92,-3.32c-0.12,-0.22 -0.37,-0.29 -0.59,-0.22l-2.39,0.96c-0.5,-0.38 -1.03,-0.7 -1.62,-0.94L14.4,2.81c-0.04,-0.24 -0.24,-0.41 -0.48,-0.41h-3.84c-0.24,0 -0.43,0.17 -0.47,0.41L9.25,5.35C8.66,5.59 8.12,5.92 7.63,6.29L5.24,5.33c-0.22,-0.08 -0.47,0 -0.59,0.22L2.74,8.87C2.62,9.08 2.66,9.34 2.86,9.48l2.03,1.58C4.84,11.36 4.8,11.69 4.8,12s0.02,0.64 0.07,0.94l-2.03,1.58c-0.18,0.14 -0.23,0.41 -0.12,0.61l1.92,3.32c0.12,0.22 0.37,0.29 0.59,0.22l2.39,-0.96c0.5,0.38 1.03,0.7 1.62,0.94l0.36,2.54c0.05,0.24 0.24,0.41 0.48,0.41h3.84c0.24,0 0.44,-0.17 0.47,-0.41l0.36,-2.54c0.59,-0.24 1.13,-0.56 1.62,-0.94l2.39,0.96c0.22,0.08 0.47,0 0.59,-0.22l1.92,-3.32c0.12,-0.22 0.07,-0.47 -0.12,-0.61L19.14,12.94zM12,15.6c-1.98,0 -3.6,-1.62 -3.6,-3.6s1.62,-3.6 3.6,-3.6 3.6,1.62 3.6,3.6S13.98,15.6 12,15.6z"/></svg></button>
+      <input type="file" id="upload-input" style="display:none">
+    </div>
+    <div class="filters" id="filters">
+      <button class="chip on" data-t="">All</button>
+      <button class="chip" data-t="link">🔗 Links</button>
+      <button class="chip" data-t="text">📝 Text</button>
+      <button class="chip" data-t="image">🖼 Images</button>
+      <button class="chip" data-t="video">🎥 Videos</button>
+      <button class="chip" data-t="audio">🎵 Audio</button>
+      <button class="chip" data-t="document">📄 Documents</button>
+      <button class="chip" data-t="archive">📦 Archives</button>
+      <button class="chip" data-t="apk">📱 Apps</button>
+      <button class="chip" data-t="contact">📇 Contacts</button>
+      <button class="chip" data-t="other">🗂 Other</button>
+    </div>
+   </div>
+  </header>
   <div class="upbar" id="upbar"><span id="upbar-text">Uploading…</span></div>
-  <div class="filters" id="filters">
-    <button class="chip on" data-t="">All</button>
-    <button class="chip" data-t="link">🔗 Links</button>
-    <button class="chip" data-t="text">📝 Text</button>
-    <button class="chip" data-t="image">🖼 Images</button>
-    <button class="chip" data-t="video">🎥 Videos</button>
-    <button class="chip" data-t="audio">🎵 Audio</button>
-    <button class="chip" data-t="document">📄 Documents</button>
-    <button class="chip" data-t="archive">📦 Archives</button>
-    <button class="chip" data-t="apk">📱 Apps</button>
-    <button class="chip" data-t="contact">📇 Contacts</button>
-    <button class="chip" data-t="other">🗂 Other</button>
+  <div class="infobar" id="weak-pw-hint" style="display:none" role="status">
+    <span><b>Your password is short.</b> It's the only thing protecting this server — change it to one with at least 12 characters in Settings → Change password.</span>
+    <button class="infobar-x" id="weak-pw-hint-x" aria-label="Dismiss">✕</button>
+  </div>
+  <div class="infobar" id="install-hint" style="display:none" role="status">
+    <span><b>Can't install from this address.</b> Without a trusted HTTPS address your browser only adds a shortcut (often named after the address) — no app name, offline use or share sheet. See Settings → Phone app &amp; sharing.</span>
+    <button class="infobar-x" id="install-hint-x" aria-label="Dismiss">✕</button>
   </div>
 
   <!-- Items view -->
@@ -177,7 +272,7 @@ input:focus{border-color:var(--accent)}
 
   <!-- Settings view -->
   <div id="settings">
-    <button class="back" id="back-btn">← Back</button>
+    <button class="back" id="back-btn">← Back to stash</button>
     <h2>Settings</h2>
 
     <div class="sec">
@@ -221,8 +316,12 @@ input:focus{border-color:var(--accent)}
     <div class="sec">
       <h3>Change password</h3>
       <div class="srow">
+        <label>Current password</label>
+        <input type="password" id="s-pw0" placeholder="Current password" autocomplete="current-password">
+      </div>
+      <div class="srow">
         <label>New password</label>
-        <input type="password" id="s-pw1" placeholder="New password">
+        <input type="password" id="s-pw1" placeholder="At least 12 characters" autocomplete="new-password">
       </div>
       <div class="srow">
         <label>Confirm password</label>
@@ -230,6 +329,16 @@ input:focus{border-color:var(--accent)}
       </div>
       <button class="sbtn" id="save-pw">Change Password</button>
       <div class="sstatus" id="pw-status"></div>
+    </div>
+
+    <div class="sec">
+      <h3>Signed-in browsers</h3>
+      <p class="snote" style="margin-bottom:12px">Browsers stay signed in for 30 days. If a phone or computer that was signed in is lost, sign out all browsers — this one stays signed in. The Stash apps are not affected.</p>
+      <div style="display:flex;gap:10px;flex-wrap:wrap">
+        <button class="sbtn" id="logout-all">Sign out all other browsers</button>
+        <button class="sbtn" id="logout">Sign out</button>
+      </div>
+      <div class="sstatus" id="sess-status"></div>
     </div>
 
     <div class="sec">
@@ -255,12 +364,28 @@ input:focus{border-color:var(--accent)}
     </div>
 
     <div class="sec">
+      <h3>Phone app &amp; sharing</h3>
+      <div class="warnbox" id="s-insecure" style="display:none">This address isn't trusted HTTPS (plain <code>http://</code>, or a self-signed certificate), so phones can't install Stash as an app here — "Install" only creates a shortcut, usually named after the address. Give the web UI a trusted certificate with <code>web_cert_path</code>/<code>web_key_path</code> (e.g. via Tailscale) — see the README's "Web app" section.</div>
+      <p class="snote" style="margin-bottom:8px"><b>Android:</b> open this page in Chrome → menu → <i>Install app</i>. Stash then appears in the share sheet of other apps.<br><b>iPhone/iPad:</b> Safari → Share → <i>Add to Home Screen</i>. iOS can't add web apps to the share sheet; use an Apple Shortcut with a share token instead (README → "iOS Shortcut").</p>
+      <h3 style="margin-top:14px">Share token</h3>
+      <p class="snote" style="margin-bottom:8px">Lets a Shortcut or script <i>add</i> items via <code>POST /api/share</code> with <code>Authorization: Bearer &lt;token&gt;</code>. It can't read or delete anything. Shown only once.</p>
+      <p class="snote" id="s-token-state" style="margin-bottom:8px">—</p>
+      <div id="s-token-out" style="display:none">
+        <div class="snote">Token:</div><div class="tokenbox" id="s-token"></div>
+        <div class="snote">Endpoint:</div><div class="tokenbox" id="s-token-url"></div>
+      </div>
+      <button class="sbtn" id="s-token-new">Create token</button>
+      <button class="sbtn" id="s-token-del" style="display:none">Revoke</button>
+      <div class="sstatus" id="token-status"></div>
+    </div>
+    <div class="sec">
       <h3>Server control</h3>
       <p class="snote" style="margin-bottom:10px">Apply TLS / address / mirror changes that take effect only at startup.</p>
       <button class="sbtn" id="restart-btn">Restart server</button>
       <div class="sstatus" id="restart-status"></div>
     </div>
   </div>
+<button class="fab" id="new-btn" title="New note or link" aria-label="New note or link"><svg viewBox="0 0 24 24"><path d="M6,2c-1.1,0 -1.99,0.9 -1.99,2L4,20c0,1.1 0.89,2 1.99,2h6v-2H6V4h7v5h5v1h2V8l-6,-6H6z"/><path d="M21.04,12.13c-0.14,0 -0.28,0.06 -0.39,0.17l-1,1 2.05,2.05 1,-1c0.21,-0.21 0.21,-0.56 0,-0.77l-1.28,-1.28c-0.11,-0.11 -0.25,-0.17 -0.38,-0.17zM18.96,13.88L13,19.84V22h2.16l5.96,-5.96 -2.05,-2.05z"/></svg></button>
 </div>
 
 <!-- Detail modal -->
@@ -272,11 +397,26 @@ input:focus{border-color:var(--accent)}
       <button class="mclose" onclick="closeModal()">✕</button>
     </div>
     <div class="mmeta" id="m-meta"></div>
+    <div class="mmedia" id="m-media"></div>
     <div class="mcontent" id="m-content" style="display:none"></div>
     <div class="mactions" id="m-actions"></div>
   </div>
 </div>
 
+<div class="lightbox" id="lightbox" onclick="this.classList.remove('on'); this.innerHTML='';"></div>
+
+<!-- Composer: new note or link -->
+<div class="overlay" id="composer" onclick="if(event.target===this) closeComposer()">
+  <div class="modal">
+    <div class="mhdr"><div class="micon txt">＋</div><span class="mtitle">New note or link</span><button class="mclose" onclick="closeComposer()">✕</button></div>
+    <label class="mlabel" for="c-content">Paste a link or write a note</label>
+    <textarea class="mfield" id="c-content" placeholder="https://… or any text"></textarea>
+    <label class="mlabel" for="c-title">Title / comment (optional)</label>
+    <input class="mfield" id="c-title" type="text" placeholder="">
+    <div class="mactions"><button class="mbtn pri" id="c-save">Save</button><button class="mbtn neu" onclick="closeComposer()">Cancel</button></div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
 <script>
 const EMOJI={link:'🔗',text:'📝',image:'🖼',video:'🎥',audio:'🎵',document:'📄',archive:'📦',apk:'📱',contact:'📇',other:'🗂'};
 const LABELS={link:'Links',text:'Text',image:'Images',video:'Videos',audio:'Audio',document:'Documents',archive:'Archives',apk:'Apps',contact:'Contacts',other:'Other'};
@@ -292,8 +432,14 @@ async function tryLogin(){
   errEl.style.display='none';
   try{
     const r=await fetch('/login',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'password='+encodeURIComponent(pw)});
-    if(r.ok){ sessionStorage.setItem('stash_pw',pw); await loadItems(); }
-    else{ errEl.style.display='block'; }
+    if(r.ok){
+      document.getElementById('pw').value='';
+      const j=await r.json().catch(()=>({}));
+      if(j.weak_password) document.getElementById('weak-pw-hint').style.display='';
+      await loadItems();
+    }
+    else if(r.status===429){ errEl.textContent='Too many attempts — wait a few minutes, then try again.'; errEl.style.display='block'; }
+    else{ errEl.textContent='Incorrect password.'; errEl.style.display='block'; }
   }catch(e){ errEl.textContent='Connection error.'; errEl.style.display='block'; }
   btn.textContent='Sign In'; btn.disabled=false;
 }
@@ -305,13 +451,28 @@ function showApp()  { document.getElementById('login').style.display='none';  do
 
 // ── Connection status pill ──────────────────────────────────────────────────────
 let statusTimer=null;
+let lastStatus=null;
 async function refreshStatus(){
   try{
     const r=await fetch('/api/status');
     if(r.status===401){ showLogin(); return; }
     if(!r.ok) return;
     const d=await r.json();
-    const el=document.getElementById('connstat');
+    setOnline(true); lastStatus=d;
+    if(pendingOps.length) flushOutbox();
+    paintStatus();
+  }catch(e){ setOnline(false); }
+}
+function paintStatus(){
+  const el=document.getElementById('connstat');
+  const pend=pendingOps.length?` · ${pendingOps.length} pending`:'';
+  el.classList.toggle('off',!online);
+  el.classList.toggle('pend',pendingOps.length>0); // narrow screens show the label only then
+  const narrow=window.matchMedia('(max-width:480px)').matches;
+  if(!online){ el.querySelector('.lbl').textContent=narrow?('offline'+(pendingOps.length?' · '+pendingOps.length:'')):'offline'+pend; el.title='No connection to the server — changes are kept and sent later'; el.classList.remove('live'); return; }
+  const d=lastStatus; if(!d){ el.querySelector('.lbl').textContent='online'+pend; return; }
+  if(pend && narrow){ el.querySelector('.lbl').textContent=`⏳ ${pendingOps.length}`; return; }
+  {
     const clients=d.clients||0;
     let txt=clients+' client'+(clients===1?'':'s');
     let title=clients+' client'+(clients===1?'':'s')+' connected';
@@ -320,42 +481,66 @@ async function refreshStatus(){
       txt+=' · mirror '+(m>0?'✓':'✗');
       title+=' · mirror '+(m>0?'connected':'disconnected');
     }
-    el.querySelector('.lbl').textContent=txt;
+    el.querySelector('.lbl').textContent=txt+pend;
     el.title=title;
     el.classList.toggle('live', clients>0);
-  }catch(e){}
+  }
 }
 function startStatusPolling(){ refreshStatus(); refreshItems(); if(!statusTimer) statusTimer=setInterval(()=>{ refreshStatus(); refreshItems(); },5000); }
 function stopStatusPolling(){ if(statusTimer){ clearInterval(statusTimer); statusTimer=null; } }
 
-// ── Items ─────────────────────────────────────────────────────────────────────
+// ── Items: server list + local outbox ─────────────────────────────────────────
+// serverItems is the last list the server returned (also cached in IndexedDB for offline use).
+// Changes made in this browser go to an outbox first (see "Outbox" below) and are shown on top
+// of serverItems until the server has them, so everything works the same offline.
+let serverItems=[], pendingOps=[], online=true, lastItemsJson='';
 async function loadItems(){
-  const r=await fetch('/api/items');
-  if(r.status===401){ showLogin(); return; }
-  if(!r.ok){ document.getElementById('items-view').innerHTML='<div class="empty"><div class="ico">⚠️</div><h3>Error loading items</h3></div>'; showApp(); return; }
-  items=await r.json();
-  itemById={};
-  items.forEach(i=>itemById[i.id]=i);
-  lastItemsJson=JSON.stringify(items);
-  render(); showApp();
+  let shown=false;
+  try{
+    pendingOps=await IDB.ops();
+    const cached=await IDB.get('items');
+    if(cached){ serverItems=cached; recompute(); showApp(); shown=true; }
+  }catch(e){}
+  try{
+    const r=await fetch('/api/items',{cache:'no-store'});
+    if(r.status===401){ showLogin(); return; }
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    const data=await r.json();
+    setOnline(true);
+    lastItemsJson=JSON.stringify(data); serverItems=data; IDB.set('items',data).catch(()=>{});
+    recompute(); showApp();
+    flushOutbox(); pollMedia(); handleShareLanding();
+  }catch(e){
+    setOnline(false);
+    if(!shown){
+      recompute(); showApp();
+      if(!serverItems.length) document.getElementById('items-view').innerHTML=emptyState('📡','Offline','Nothing cached yet — connect once to load your stash.');
+    }
+    handleShareLanding();
+  }
 }
 
 // Poll the item list so the view stays live (new stashes, downloads, deletes) without a manual
 // refresh. Only re-renders when the data actually changed, to avoid resetting scroll every tick.
-let lastItemsJson='';
-async function refreshItems(){
-  if(document.getElementById('settings').classList.contains('on')) return;
+async function refreshItems(force){
+  if(!force && document.getElementById('settings').classList.contains('on')) return;
   try{
     const r=await fetch('/api/items',{cache:'no-store'});
     if(r.status===401){ showLogin(); return; }
     if(!r.ok) return;
     const data=await r.json();
+    setOnline(true);
     const js=JSON.stringify(data);
-    if(js===lastItemsJson) return;
-    lastItemsJson=js;
-    items=data; itemById={}; items.forEach(i=>itemById[i.id]=i);
-    render();
-  }catch(e){}
+    if(js===lastItemsJson && !force) return;
+    lastItemsJson=js; serverItems=data; IDB.set('items',data).catch(()=>{});
+    recompute();
+  }catch(e){ setOnline(false); }
+}
+
+function recompute(){
+  items=applyOutbox(serverItems,pendingOps);
+  itemById={}; items.forEach(i=>itemById[i.id]=i);
+  render(); paintStatus();
 }
 
 function fmtDate(ts){
@@ -376,6 +561,23 @@ function fmtDate(ts){
 // interprets textContent as HTML.
 function esc(s){ return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 
+// Empty state like the app's (medallion over a soft white→indigo wash).
+const INBOX_GLYPH='<svg width="60" height="60" viewBox="0 0 24 24" fill="none" stroke="#1A237E" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12,4 L12,13.5"/><path d="M8,9.5 L12,13.5 L16,9.5"/><path d="M5,14.5 L5,19 L19,19 L19,14.5"/></svg>';
+function emptyState(glyph,title,sub){
+  return `<div class="grid"><div class="empty"><div class="medal">${glyph}</div><h3>${esc(title)}</h3><p>${esc(sub)}</p></div></div>`;
+}
+
+// Same grouping as the app's list: 📌 Pinned, then Today / Yesterday / This Week / This Month / Older.
+function groupOf(ts){
+  const d0=new Date(); d0.setHours(0,0,0,0); const today=d0.getTime(), day=86400000;
+  if(ts>=today) return 'Today';
+  if(ts>=today-day) return 'Yesterday';
+  if(ts>=today-7*day) return 'This Week';
+  if(ts>=today-30*day) return 'This Month';
+  return 'Older';
+}
+function hostOf(u){ try{ return new URL(u).hostname.replace(/^www\./,''); }catch(e){ return ''; } }
+
 function render(){
   const view=document.getElementById('items-view');
   let list=items;
@@ -383,37 +585,50 @@ function render(){
   if(searchQ){ const q=searchQ.toLowerCase(); list=list.filter(i=>(i.title||'').toLowerCase().includes(q)||(i.content||'').toLowerCase().includes(q)); }
 
   if(!list.length){
-    view.innerHTML='<div class="empty"><div class="ico">📭</div><h3>No items</h3><p>Nothing matches that filter</p></div>'; return;
+    view.innerHTML = searchQ ? emptyState('🔍','No results','Nothing matches “'+searchQ+'”.')
+      : activeType ? emptyState(EMOJI[activeType]||'🗂','No '+(LABELS[activeType]||'items').toLowerCase()+' yet','Items of this type show up here.')
+      : emptyState(INBOX_GLYPH,'Nothing here yet','Share to Stash from any app, or tap the note button to add something.');
+    return;
   }
   const isTextLike = t => t==='text'||t==='link';
-  const cards=list.map(item=>{
+  const card=item=>{
     const t=item.type||'other';
-    const emoji=EMOJI[t]||'📎';
-    const title=item.title||item.content?.slice(0,60)||'(untitled)';
-    const sub=item.mime_type||(LABELS[t]||t);
-    const date=fmtDate(item.created_at);
-    const cloud=!item.has_file&&!isTextLike(t)?'<span class="badge">☁ cloud</span>':'';
-    const pin=item.is_pinned?'<span class="pinned">📌</span>':'';
-
-    let iconEl;
-    if(item.thumbnail_b64){
-      const img=document.createElement('img'); img.className='card-thumb';
-      img.setAttribute('src','data:image/jpeg;base64,'+item.thumbnail_b64); img.alt='';
-      iconEl=img.outerHTML;
+    // Like the app: files show the filename as title and the comment (or type) below; links the
+    // title (or URL) with the site below; notes their first line.
+    let title, sub;
+    if(isTextLike(t)){
+      title=item.title||(item.content||'').slice(0,80)||'(untitled)';
+      sub=t==='link'?(hostOf(item.content)||'Link'):(LABELS.text||'Text');
     } else {
-      iconEl=`<div class="card-icon">${emoji}</div>`;
+      title=item.content||LABELS[t]||'File';
+      sub=(item.title&&item.title!==item.content)?item.title:(LABELS[t]||t);
     }
+    const date=new Date(item.created_at).toLocaleDateString([],{month:'short',day:'numeric',year:'numeric'});
+    const cloud=!item.has_file&&!isTextLike(t)&&!item._pending?'<span class="cloud" title="Only on the device that added it">☁</span>':'';
+    const pend=item._pending?'<span class="badge pend">⏳ pending</span>':'';
+    const fetching=fetchingIds.has(item.id)?'<span class="badge fetch">⬇ fetching</span>':'';
+    // Media-attached indicator for links whose media the server fetched: ▶ video, ♪ audio.
+    const media=(t==='link'&&item.has_file)?`<span class="media-badge">${(item.mime_type||'').indexOf('audio/')===0?'♪':'▶'}</span>`:'';
+    const tile=item.thumbnail_b64
+      ? `<img src="data:image/jpeg;base64,${item.thumbnail_b64.replace(/[^A-Za-z0-9+/=]/g,'')}" alt="">`
+      : (item.is_pinned?'📌':(EMOJI[t]||'🗂'));
     return `<div class="card t-${t}" onclick="openModal('${item.id}')">
-      ${iconEl}
+      <span class="card-stripe"></span>
+      <div class="card-tile">${tile}</div>
       <div class="card-body">
         <div class="card-title">${esc(title)}</div>
         <div class="card-sub">${esc(sub)}</div>
-        <div class="card-foot"><span class="card-date">${date}</span>${pin}${cloud}</div>
+        <div class="card-foot"><span class="card-date">${date}</span>${media}${cloud}${fetching}${pend}</div>
       </div>
     </div>`;
-  }).join('');
-
-  view.innerHTML=`<div class="count">${list.length} item${list.length!==1?'s':''}</div><div class="grid">${cards}</div>`;
+  };
+  let html='', last='';
+  for(const item of list){
+    const g=item.is_pinned?'📌  Pinned':groupOf(item.created_at);
+    if(g!==last){ html+=`<div class="ghead">${g}</div>`; last=g; }
+    html+=card(item);
+  }
+  view.innerHTML=`<div class="grid">${html}</div>`;
 }
 
 // ── Filters & search ──────────────────────────────────────────────────────────
@@ -438,11 +653,11 @@ function openModal(id){
   // Icon or thumbnail
   const iconEl=document.getElementById('m-icon');
   if(item.thumbnail_b64){
-    const img=document.createElement('img'); img.className='micon';
+    const img=document.createElement('img'); img.className='micon t-'+t;
     img.setAttribute('src','data:image/jpeg;base64,'+item.thumbnail_b64); img.alt='';
     iconEl.innerHTML=''; iconEl.appendChild(img);
   } else {
-    iconEl.className='micon txt'; iconEl.textContent=emoji;
+    iconEl.className='micon txt t-'+t; iconEl.textContent=item.is_pinned?'📌':emoji;
   }
 
   document.getElementById('m-title').textContent=title;
@@ -451,6 +666,8 @@ function openModal(id){
   if(item.mime_type) meta+=` · ${item.mime_type}`;
   document.getElementById('m-meta').textContent=meta;
 
+  showMedia(item);
+
   const contentEl=document.getElementById('m-content');
   if(isTextLike && item.content){ contentEl.textContent=item.content; contentEl.style.display='block'; }
   else { contentEl.style.display='none'; }
@@ -458,40 +675,80 @@ function openModal(id){
   const act=document.getElementById('m-actions');
   act.innerHTML='';
   function mkBtn(cls,label,handler){ const b=document.createElement('button'); b.className='mbtn '+cls; b.textContent=label; b.addEventListener('click',handler); act.appendChild(b); return b; }
+  const isHttp=u=>!!u&&(u.startsWith('https://')||u.startsWith('http://'));
   if(t==='link'){
     // C3 guard: window.open is only called when the URL starts with http:// or https://.
     // This prevents javascript: URIs (and other dangerous schemes like data:, blob:, vbscript:)
-    // from being executed via the "Open Link" button.  A link item whose content was set to
-    // "javascript:alert(1)" would otherwise run arbitrary JS in the web UI origin.
-    const openLink=()=>mkBtn('lnk','🔗 Open Link',()=>{ const u=item.content; if(u&&(u.startsWith('https://')||u.startsWith('http://'))) window.open(u,'_blank'); });
-    if(item.has_file){
-      // The link has fetched media attached (has_file flips true only once the file is on the server,
-      // never mid-download). Offer Download and drop Copy URL so the dialog stays at three buttons
-      // (Download / Open Link / Delete) instead of overflowing to four.
-      mkBtn('pri','⬇ Download',()=>{ window.location.href='/api/file/'+item.id; });
-      openLink();
-    } else {
-      openLink();
-      mkBtn('neu','📋 Copy URL',()=>{ navigator.clipboard?.writeText(item.content); });
-    }
+    // from being executed via the "Open Link" button.
+    mkBtn('lnk','🔗 Open',()=>{ if(isHttp(item.content)) window.open(item.content,'_blank','noopener'); });
+    if(item.has_file) mkBtn('pri','⬇ Download',()=>{ window.location.href='/api/file/'+item.id; });
+    else mkBtn('neu','📋 Copy URL',()=>{ navigator.clipboard?.writeText(item.content); toast('Copied'); });
   } else if(t==='text'){
-    mkBtn('pri','📋 Copy Text',()=>{ navigator.clipboard?.writeText(item.content); });
+    mkBtn('pri','📋 Copy',()=>{ navigator.clipboard?.writeText(item.content); toast('Copied'); });
   } else if(item.has_file){
     mkBtn('pri','⬇ Download',()=>{ window.location.href='/api/file/'+item.id; });
-  } else {
-    const s=document.createElement('span'); s.style.cssText='color:var(--dim);font-size:13px'; s.textContent='☁ Only available on the sync server — download from the app'; act.appendChild(s);
+  } else if(!item._pending){
+    const s=document.createElement('span'); s.style.cssText='color:var(--dim);font-size:13px;flex-basis:100%'; s.textContent='☁ The file is only on the device that added it so far'; act.appendChild(s);
+  }
+  if(navigator.share) mkBtn('neu','↗ Share',()=>shareItem(item));
+  mkBtn('neu',item.is_pinned?'📌 Unpin':'📌 Pin',async()=>{
+    await perform({kind:'patch',id:item.id,fields:{is_pinned:!item.is_pinned},updated_at:Date.now()});
+    closeModal();
+  });
+  mkBtn('neu','✏️ Edit',()=>editItem(item));
+  if(t==='link' && !item.has_file && !item._pending && mediaSupported){
+    const b=mkBtn('neu',fetchingIds.has(item.id)?'⬇ Fetching…':'⬇ Fetch media',()=>chooseMedia(item));
+    if(fetchingIds.has(item.id)) b.disabled=true;
   }
   mkBtn('del','🗑 Delete',async()=>{
     if(!confirm('Delete this item? This cannot be undone.')) return;
-    const r=await fetch('/api/items/'+item.id,{method:'DELETE'});
-    if(r.status===401){ closeModal(); showLogin(); return; }
-    if(r.ok){ closeModal(); items=items.filter(i=>i.id!==item.id); itemById={}; items.forEach(i=>itemById[i.id]=i); lastItemsJson=JSON.stringify(items); render(); }
-    else { alert('Delete failed: '+(await r.text())); }
+    closeModal();
+    await perform({kind:'delete',id:item.id});
   });
 
   document.getElementById('overlay').classList.add('on');
 }
-function closeModal(){ document.getElementById('overlay').classList.remove('on'); }
+// ── Media preview / player ─────────────────────────────────────────────────────
+// Images are shown in the detail view (tap → full screen), audio and video get the browser's
+// player. The server answers byte-range requests, so seeking works without loading everything.
+// Items still waiting in the outbox (e.g. shared offline) play from the local copy.
+let mediaUrl=null;
+function mediaKind(item){
+  const t=item.type||'other', m=item.mime_type||'';
+  if(t==='image') return 'image';
+  if(t==='video'||(t==='link'&&m.startsWith('video/'))) return 'video';
+  if(t==='audio'||(t==='link'&&m.startsWith('audio/'))) return 'audio';
+  return null;
+}
+function clearMedia(){
+  const box=document.getElementById('m-media');
+  box.querySelectorAll('video,audio').forEach(m=>{ try{ m.pause(); m.removeAttribute('src'); m.load(); }catch(e){} });
+  box.innerHTML='';
+  if(mediaUrl){ URL.revokeObjectURL(mediaUrl); mediaUrl=null; }
+}
+function showMedia(item){
+  clearMedia();
+  const kind=mediaKind(item); if(!kind) return;
+  let src=null;
+  if(item._blob){ mediaUrl=URL.createObjectURL(item._blob); src=mediaUrl; }
+  else if(item.has_file) src='/api/file/'+encodeURIComponent(item.id);
+  if(!src) return;
+  const box=document.getElementById('m-media');
+  const fail=msg=>{ box.innerHTML=''; const n=document.createElement('div'); n.className='mnote'; n.textContent=msg; box.appendChild(n); };
+  if(kind==='image'){
+    const img=document.createElement('img'); img.alt=''; img.decoding='async'; img.src=src;
+    img.onerror=()=>fail("This browser can't show this image format — use Download.");
+    img.onclick=()=>{ const lb=document.getElementById('lightbox'); lb.innerHTML=''; const big=document.createElement('img'); big.alt=''; big.src=src; lb.appendChild(big); lb.classList.add('on'); };
+    box.appendChild(img);
+  } else {
+    const el=document.createElement(kind); el.controls=true; el.preload='metadata'; el.src=src;
+    if(kind==='video'){ el.playsInline=true; if(item.thumbnail_b64) el.poster='data:image/jpeg;base64,'+item.thumbnail_b64; }
+    el.onerror=()=>fail("This browser can't play this file — use Download.");
+    box.appendChild(el);
+  }
+}
+
+function closeModal(){ clearMedia(); document.getElementById('overlay').classList.remove('on'); }
 function maybeClose(e){ if(e.target===document.getElementById('overlay')) closeModal(); }
 document.addEventListener('keydown',e=>{ if(e.key==='Escape') closeModal(); });
 
@@ -504,10 +761,47 @@ uploadInput.addEventListener('change',()=>{
   uploadFile(file);
   uploadInput.value=''; // allow re-selecting the same file later
 });
-function uploadFile(file){
+// Thumbnail for the item lists (all clients): 160×160, centre-cropped JPEG, as base64 without the
+// data: prefix. The browser decodes whatever it can display and applies photo rotation (EXIF);
+// for a video, a frame about a second in. '' if it can't (the server then tries with ffmpeg).
+const THUMB=160;
+function thumbFromSource(src,w,h){
+  const c=document.createElement('canvas'); c.width=THUMB; c.height=THUMB;
+  const s=Math.min(w,h); if(!s) return '';
+  c.getContext('2d').drawImage(src,(w-s)/2,(h-s)/2,s,s,0,0,THUMB,THUMB);
+  const url=c.toDataURL('image/jpeg',0.72);
+  return url.startsWith('data:image/jpeg;base64,')?url.slice(23):'';
+}
+async function makeThumb(file,type){
+  if(!file||(type!=='image'&&type!=='video')) return '';
+  try{
+    if(type==='image'){
+      const bmp=await createImageBitmap(file);
+      try{ return thumbFromSource(bmp,bmp.width,bmp.height); } finally{ bmp.close&&bmp.close(); }
+    }
+    const url=URL.createObjectURL(file);
+    try{
+      return await new Promise(resolve=>{
+        const v=document.createElement('video'); v.muted=true; v.playsInline=true; v.preload='auto'; v.src=url;
+        const done=r=>{ clearTimeout(t); v.removeAttribute('src'); v.load(); resolve(r); };
+        const t=setTimeout(()=>done(''),10000);
+        v.onloadedmetadata=()=>{ v.currentTime=Math.min(1,(v.duration||0)/2); };
+        v.onseeked=()=>done(thumbFromSource(v,v.videoWidth,v.videoHeight));
+        v.onerror=()=>done('');
+      });
+    } finally{ URL.revokeObjectURL(url); }
+  }catch(e){ return ''; }
+}
+
+async function uploadFile(file){
   const bar=document.getElementById('upbar'), txt=document.getElementById('upbar-text');
   bar.className='upbar on'; txt.textContent='Uploading '+file.name+'…';
-  const fd=new FormData(); fd.append('file',file,file.name);
+  const id=newId();
+  const queue=()=>{ bar.className='upbar'; perform({kind:'upload',id,file,name:file.name,mime:file.type,created_at:Date.now()}); toast('Offline — '+file.name+' will upload when back online'); };
+  if(!online){ queue(); return; }
+  const fd=new FormData(); fd.append('id',id);
+  const thumb=await makeThumb(file,guessType(file.type,file.name)); if(thumb) fd.append('thumbnail_b64',thumb);
+  fd.append('file',file,file.name);
   const xhr=new XMLHttpRequest();
   xhr.open('POST','/api/upload');
   xhr.upload.onprogress=e=>{ if(e.lengthComputable){ const pct=Math.round(e.loaded/e.total*100); txt.textContent='Uploading '+file.name+'… '+pct+'%'; } };
@@ -516,7 +810,7 @@ function uploadFile(file){
     if(xhr.status===200){ txt.textContent='✓ '+file.name+' uploaded'; refreshItems(); setTimeout(()=>{ bar.className='upbar'; },1800); }
     else { bar.className='upbar on err'; txt.textContent='✗ Upload failed: '+(xhr.responseText||xhr.status); setTimeout(()=>{ bar.className='upbar'; },3500); }
   };
-  xhr.onerror=()=>{ bar.className='upbar on err'; txt.textContent='✗ Upload failed (network error)'; setTimeout(()=>{ bar.className='upbar'; },3500); };
+  xhr.onerror=()=>{ setOnline(false); queue(); };
   xhr.send(fd);
 }
 
@@ -573,17 +867,21 @@ document.getElementById('save-addr').onclick=async()=>{
 };
 
 document.getElementById('save-pw').onclick=async()=>{
+  const pw0=document.getElementById('s-pw0').value;
   const pw1=document.getElementById('s-pw1').value, pw2=document.getElementById('s-pw2').value;
   const st=document.getElementById('pw-status');
+  if(!pw0){ st.textContent='Enter your current password.'; st.style.color='var(--danger)'; return; }
   if(!pw1){ st.textContent='Enter a new password.'; st.style.color='var(--danger)'; return; }
+  if([...pw1].length<12){ st.textContent='✗ The new password needs at least 12 characters (a few random words work well).'; st.style.color='var(--danger)'; return; }
   if(pw1!==pw2){ st.textContent='✗ Passwords do not match.'; st.style.color='var(--danger)'; return; }
   st.textContent='Saving…'; st.style.color='var(--dim)';
   const r=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({new_password:pw1})});
+    body:JSON.stringify({new_password:pw1,current_password:pw0})});
   const msg=await r.text();
   if(r.ok){
     st.textContent='✓ Password changed — please sign in again.'; st.style.color='var(--text)';
-    document.getElementById('s-pw1').value=''; document.getElementById('s-pw2').value='';
+    document.getElementById('weak-pw-hint').style.display='none';
+    for(const id of ['s-pw0','s-pw1','s-pw2']) document.getElementById(id).value='';
     setTimeout(()=>{ showLogin(); },2000);
   } else {
     st.textContent='✗ '+msg; st.style.color='var(--danger)';
@@ -626,6 +924,319 @@ document.getElementById('restart-btn').onclick=async()=>{
     try{ const r=await fetch('/api/status',{cache:'no-store'}); if(r.ok||r.status===401){ clearInterval(t); st.textContent='✓ Back up — reloading…'; st.style.color='var(--text)'; setTimeout(()=>location.reload(),600);} }catch(e){}
     if(tries>40){ clearInterval(t); st.textContent='Server did not come back — check it manually.'; st.style.color='var(--danger)'; }
   },500);
+};
+
+// ── Local storage (IndexedDB) ─────────────────────────────────────────────────
+// 'kv' holds the cached item list; 'outbox' holds changes not yet on the server. The service
+// worker (sw.js) writes shared items into the same outbox. Falls back to memory if IndexedDB is
+// unavailable (e.g. some private-browsing modes).
+const IDB=(()=>{
+  let dbp=null; const mem={kv:{},outbox:[]}; let memKey=1;
+  function open(){
+    if(!('indexedDB' in window)) return Promise.reject(new Error('no idb'));
+    if(!dbp) dbp=new Promise((res,rej)=>{ const r=indexedDB.open('stash',1);
+      r.onupgradeneeded=()=>{ const d=r.result;
+        if(!d.objectStoreNames.contains('outbox')) d.createObjectStore('outbox',{keyPath:'key',autoIncrement:true});
+        if(!d.objectStoreNames.contains('kv')) d.createObjectStore('kv'); };
+      r.onsuccess=()=>res(r.result); r.onerror=()=>rej(r.error); });
+    return dbp;
+  }
+  async function tx(store,mode,fn){
+    const d=await open();
+    return new Promise((res,rej)=>{ const t=d.transaction(store,mode); const req=fn(t.objectStore(store)); let out;
+      if(req) req.onsuccess=()=>{ out=req.result; };
+      t.oncomplete=()=>res(out); t.onerror=()=>rej(t.error); t.onabort=()=>rej(t.error); });
+  }
+  const safe=(p,fallback)=>p.catch(fallback);
+  return {
+    get:k=>safe(tx('kv','readonly',s=>s.get(k)),()=>mem.kv[k]),
+    set:(k,v)=>safe(tx('kv','readwrite',s=>s.put(v,k)),()=>{ mem.kv[k]=v; }),
+    ops:()=>safe(tx('outbox','readonly',s=>s.getAll()),()=>mem.outbox.slice()),
+    addOp:op=>safe(tx('outbox','readwrite',s=>s.add(op)),()=>{ mem.outbox.push({...op,key:memKey++}); }),
+    delOp:key=>safe(tx('outbox','readwrite',s=>s.delete(key)),()=>{ mem.outbox=mem.outbox.filter(o=>o.key!==key); }),
+  };
+})();
+
+function newId(){
+  if(crypto.randomUUID) return crypto.randomUUID();
+  const b=crypto.getRandomValues(new Uint8Array(16)); b[6]=(b[6]&15)|64; b[8]=(b[8]&63)|128;
+  const h=[...b].map(x=>x.toString(16).padStart(2,'0')).join('');
+  return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`;
+}
+const isUrl=s=>/^https?:\/\/\S+$/i.test((s||'').trim());
+const firstLine=s=>((s||'').split('\n').find(l=>l.trim())||'').trim().slice(0,60);
+function guessType(mime,name){
+  mime=mime||''; const ext=(name||'').split('.').pop().toLowerCase();
+  if(mime.startsWith('image/')) return 'image';
+  if(mime.startsWith('video/')) return 'video';
+  if(mime.startsWith('audio/')) return 'audio';
+  if(mime==='application/pdf'||['pdf','doc','docx','odt','txt','md'].includes(ext)) return 'document';
+  if(['zip','tar','gz','7z','rar'].includes(ext)) return 'archive';
+  return 'other';
+}
+
+// ── Outbox ────────────────────────────────────────────────────────────────────
+// Ops: create {id, content, title, type, created_at} · upload {id, file, name, mime, title,
+// created_at} · patch {id, fields, updated_at} · delete {id}. New items carry a client-made id,
+// so a resend after a lost response can't create a duplicate; patches carry the time the edit
+// was made, so the server's last-writer-wins applies to offline edits too.
+function applyOutbox(server,ops){
+  const map=new Map(server.map(i=>[i.id,{...i}]));
+  for(const op of ops){
+    if(op.kind==='create'&&!map.has(op.id)){
+      const type=op.type||(isUrl(op.content)?'link':'text');
+      map.set(op.id,{id:op.id,title:op.title||(type==='text'?firstLine(op.content):''),content:op.content,type,mime_type:'text/plain',is_pinned:false,created_at:op.created_at,updated_at:op.created_at,has_file:false,thumbnail_b64:'',_pending:true});
+    } else if(op.kind==='upload'&&!map.has(op.id)){
+      map.set(op.id,{id:op.id,title:op.title||'',content:op.name,type:guessType(op.mime,op.name),mime_type:op.mime||'',is_pinned:false,created_at:op.created_at,updated_at:op.created_at,has_file:false,thumbnail_b64:'',_pending:true,_blob:op.file||null});
+    } else if(op.kind==='patch'&&map.has(op.id)){
+      Object.assign(map.get(op.id),op.fields,{_pending:true});
+    } else if(op.kind==='delete'){
+      map.delete(op.id);
+    }
+  }
+  return [...map.values()].sort((a,b)=>(b.is_pinned-a.is_pinned)||(b.created_at-a.created_at));
+}
+
+async function perform(op){
+  await IDB.addOp(op);
+  pendingOps=await IDB.ops();
+  recompute();
+  flushOutbox();
+}
+
+const JSONH={'Content-Type':'application/json'};
+function sendOp(op){
+  switch(op.kind){
+    case 'create': return fetch('/api/items',{method:'POST',headers:JSONH,body:JSON.stringify({id:op.id,content:op.content,title:op.title||'',type:op.type||undefined,created_at:op.created_at})});
+    case 'patch': return fetch('/api/items/'+op.id,{method:'PATCH',headers:JSONH,body:JSON.stringify({...op.fields,updated_at:op.updated_at})});
+    case 'delete': return fetch('/api/items/'+op.id,{method:'DELETE'});
+    case 'upload': return (async()=>{
+      const fd=new FormData(); fd.append('id',op.id); if(op.title) fd.append('title',op.title);
+      const thumb=await makeThumb(op.file,guessType(op.mime,op.name)); if(thumb) fd.append('thumbnail_b64',thumb); // before 'file'
+      fd.append('file',op.file,op.name||'upload'); return fetch('/api/upload',{method:'POST',body:fd});
+    })();
+  }
+  return Promise.resolve(new Response(null,{status:400}));
+}
+
+let flushing=null;
+function flushOutbox(){
+  if(!flushing) flushing=doFlush().finally(()=>{ flushing=null; });
+  return flushing;
+}
+async function doFlush(){
+  let sent=0;
+  for(const op of await IDB.ops()){
+    let r;
+    try{ r=await sendOp(op); }catch(e){ setOnline(false); break; }   // offline: keep it, retry later
+    if(r.status===401){ showLogin(); break; }
+    if(r.status>=500) break;                                        // server trouble: retry later
+    if(!r.ok){ const m=await r.text().catch(()=>''); toast('A change was rejected: '+(m.replace(/^\{.*"error":"([^"]*)".*$/,'$1')||r.status)); }
+    await IDB.delOp(op.key); sent++;
+  }
+  pendingOps=await IDB.ops();
+  if(sent){ setOnline(true); await refreshItems(true); } else recompute();
+  return sent;
+}
+
+function setOnline(v){
+  if(online===v) return;
+  online=v; paintStatus();
+  if(v && pendingOps.length) flushOutbox();
+}
+window.addEventListener('online',()=>{ refreshStatus(); flushOutbox(); });
+window.addEventListener('offline',()=>setOnline(false));
+document.addEventListener('visibilitychange',()=>{ if(document.visibilityState==='visible'){ refreshItems(true); if(pendingOps.length) flushOutbox(); } });
+
+// ── Toast ─────────────────────────────────────────────────────────────────────
+let toastTimer;
+function toast(msg){
+  const t=document.getElementById('toast'); t.textContent=msg; t.classList.add('on');
+  clearTimeout(toastTimer); toastTimer=setTimeout(()=>t.classList.remove('on'),3200);
+}
+
+// ── Composer (new note / link) ────────────────────────────────────────────────
+function openComposer(prefill){
+  document.getElementById('c-content').value=prefill||'';
+  document.getElementById('c-title').value='';
+  document.getElementById('composer').classList.add('on');
+  setTimeout(()=>document.getElementById('c-content').focus(),50);
+}
+function closeComposer(){ document.getElementById('composer').classList.remove('on'); }
+document.getElementById('new-btn').onclick=()=>openComposer('');
+document.getElementById('c-save').onclick=async()=>{
+  const content=document.getElementById('c-content').value.trim();
+  const title=document.getElementById('c-title').value.trim();
+  if(!content){ toast('Write something first'); return; }
+  closeComposer();
+  await perform({kind:'create',id:newId(),content,title,type:isUrl(content)?'link':'text',created_at:Date.now()});
+  toast(online?'Saved':'Saved — will sync when online');
+};
+
+// ── Edit / share ──────────────────────────────────────────────────────────────
+function editItem(item){
+  const c=document.getElementById('m-content'); c.style.display='block'; c.style.whiteSpace='normal';
+  c.innerHTML='';
+  const mk=(tag,label,val)=>{ const l=document.createElement('label'); l.className='mlabel'; l.textContent=label; const f=document.createElement(tag); f.className='mfield'; f.value=val||''; c.appendChild(l); c.appendChild(f); return f; };
+  const fTitle=mk('input','Title / comment',item.title);
+  const fContent=(item.type==='text'||item.type==='link')?mk('textarea',item.type==='link'?'URL':'Text',item.content):null;
+  const act=document.getElementById('m-actions'); act.innerHTML='';
+  const save=document.createElement('button'); save.className='mbtn pri'; save.textContent='Save';
+  save.onclick=async()=>{
+    const fields={title:fTitle.value.trim()};
+    if(fContent){
+      const v=fContent.value.trim();
+      if(item.type==='link'&&!isUrl(v)){ toast('A link must start with http:// or https://'); return; }
+      if(!v){ toast('Content can’t be empty'); return; }
+      fields.content=v;
+    }
+    closeModal(); c.style.whiteSpace='';
+    await perform({kind:'patch',id:item.id,fields,updated_at:Date.now()});
+  };
+  const cancel=document.createElement('button'); cancel.className='mbtn neu'; cancel.textContent='Cancel';
+  cancel.onclick=()=>{ c.style.whiteSpace=''; openModal(item.id); };
+  act.appendChild(save); act.appendChild(cancel);
+}
+
+async function shareItem(item){
+  try{
+    if(item.type==='link') return await navigator.share({title:item.title||undefined,url:item.content});
+    if(item.type==='text') return await navigator.share({title:item.title||undefined,text:item.content});
+    if(item.has_file){
+      toast('Preparing…');
+      const r=await fetch('/api/file/'+item.id); const blob=await r.blob();
+      const file=new File([blob],item.content||'file',{type:item.mime_type||blob.type});
+      if(navigator.canShare&&navigator.canShare({files:[file]})) return await navigator.share({files:[file],title:item.title||undefined});
+      toast('This browser can’t share files — use Download');
+    }
+  }catch(e){ if(e&&e.name!=='AbortError') toast('Share failed'); }
+}
+
+// ── Server-side media download (yt-dlp) ───────────────────────────────────────
+let fetchingIds=new Set(), mediaSupported=false, mediaTimer=null, mediaErrors={};
+async function pollMedia(){
+  try{
+    const r=await fetch('/api/media/status',{cache:'no-store'});
+    if(!r.ok) return;
+    const d=await r.json();
+    mediaSupported=!!d.supported;
+    const now=new Set(d.fetching||[]);
+    const finished=[...fetchingIds].filter(id=>!now.has(id));
+    fetchingIds=now;
+    for(const id of finished){
+      const err=(d.errors||{})[id];
+      const name=(itemById[id]&&(itemById[id].title||itemById[id].content))||'link';
+      toast(err?('Media fetch failed: '+err):('Media ready: '+name.slice(0,40)));
+    }
+    if(finished.length) await refreshItems(true); else render();
+  }catch(e){}
+  clearTimeout(mediaTimer);
+  if(fetchingIds.size) mediaTimer=setTimeout(pollMedia,3000);
+}
+function chooseMedia(item){
+  const act=document.getElementById('m-actions'); act.innerHTML='';
+  const opts=[['Best',{}],['720p',{height:720}],['480p',{height:480}],['Audio only',{audio_only:true}]];
+  for(const [label,body] of opts){
+    const b=document.createElement('button'); b.className='mbtn neu'; b.textContent=label;
+    b.onclick=async()=>{
+      closeModal();
+      try{
+        const r=await fetch('/api/items/'+item.id+'/fetch-media',{method:'POST',headers:JSONH,body:JSON.stringify(body)});
+        if(r.status===401){ showLogin(); return; }
+        const d=await r.json().catch(()=>({}));
+        if(!r.ok){ toast(d.error||('Failed: '+r.status)); return; }
+        fetchingIds.add(item.id); render(); toast('Fetching media on the server…'); pollMedia();
+      }catch(e){ toast('Offline — media can only be fetched while connected'); }
+    };
+    act.appendChild(b);
+  }
+}
+
+// ── Share target landing ("send to Stash") ────────────────────────────────────
+// The service worker stores a share in the outbox and redirects here with ?share=queued; without
+// a service worker the server saves it and redirects with ?share=ok.
+async function handleShareLanding(){
+  const p=new URLSearchParams(location.search); const s=p.get('share');
+  if(!s) return;
+  history.replaceState(null,'','/');
+  if(s==='queued'){
+    pendingOps=await IDB.ops(); recompute();
+    const sent=await flushOutbox();
+    toast(sent||!pendingOps.length?'Saved to Stash':'Saved — will sync when online');
+  } else if(s==='ok'){ toast('Saved to Stash'); refreshItems(true); }
+  else if(s==='login'){ toast('Sign in, then share again'); }
+  else toast('Sharing failed');
+}
+
+// ── Install as an app ─────────────────────────────────────────────────────────
+let installEvt=null;
+window.addEventListener('beforeinstallprompt',e=>{ e.preventDefault(); installEvt=e; document.getElementById('install-btn').style.display=''; });
+document.getElementById('install-btn').onclick=async()=>{
+  if(!installEvt) return;
+  installEvt.prompt(); await installEvt.userChoice.catch(()=>{}); installEvt=null;
+  document.getElementById('install-btn').style.display='none';
+};
+// A real install (app name "Stash", icon, offline, share sheet) needs a service worker, which
+// browsers only allow on a trusted origin. On plain http:// to an IP, or https:// with a
+// certificate the browser doesn't trust, "Install" can only make a shortcut — typically labelled
+// with the address. Say so instead of letting that look like a broken install.
+let installBlocked=!window.isSecureContext||!('serviceWorker' in navigator);
+function showInstallHint(){
+  installBlocked=true;
+  let dismissed=false; try{ dismissed=localStorage.getItem('stash_install_hint_dismissed')==='1'; }catch(e){}
+  if(!dismissed) document.getElementById('install-hint').style.display='';
+}
+document.getElementById('weak-pw-hint-x').onclick=()=>{ document.getElementById('weak-pw-hint').style.display='none'; };
+document.getElementById('logout-all').onclick=async()=>{
+  const st=document.getElementById('sess-status');
+  if(!confirm('Sign out every other browser that is signed in to Stash?')) return;
+  const r=await fetch('/api/logout-all',{method:'POST'}).catch(()=>null);
+  st.textContent=r&&r.ok?'✓ All other browsers are signed out.':'✗ '+(r?await r.text():'Connection error.');
+  st.style.color=r&&r.ok?'var(--text)':'var(--danger)';
+};
+document.getElementById('logout').onclick=async()=>{
+  await fetch('/logout',{method:'POST'}).catch(()=>null);
+  try{ await IDB.set('items',null); }catch(e){} // don't leave the item list cached on this device
+  location.reload();
+};
+document.getElementById('install-hint-x').onclick=()=>{
+  document.getElementById('install-hint').style.display='none';
+  try{ localStorage.setItem('stash_install_hint_dismissed','1'); }catch(e){}
+};
+const standalone=window.matchMedia('(display-mode: standalone)').matches||navigator.standalone;
+if(installBlocked){ if(!standalone) showInstallHint(); }
+else navigator.serviceWorker.register('/sw.js').catch(e=>{ console.warn('service worker:',e); if(!standalone) showInstallHint(); });
+
+// ── Settings: phone app & share token ─────────────────────────────────────────
+async function refreshTokenState(){
+  document.getElementById('s-insecure').style.display=installBlocked?'block':'none';
+  try{
+    const r=await fetch('/api/share-token'); if(!r.ok) return;
+    const d=await r.json();
+    document.getElementById('s-token-state').textContent=d.exists?'A share token exists. Creating a new one replaces it.':'No share token yet.';
+    document.getElementById('s-token-new').textContent=d.exists?'Replace token':'Create token';
+    document.getElementById('s-token-del').style.display=d.exists?'':'none';
+  }catch(e){}
+}
+document.getElementById('settings-btn').addEventListener('click',refreshTokenState);
+document.getElementById('s-token-new').onclick=async()=>{
+  const st=document.getElementById('token-status');
+  const r=await fetch('/api/share-token',{method:'POST'});
+  if(!r.ok){ st.textContent='✗ '+r.status; st.style.color='var(--danger)'; return; }
+  const d=await r.json();
+  document.getElementById('s-token').textContent=d.token;
+  document.getElementById('s-token-url').textContent=location.origin+'/api/share';
+  document.getElementById('s-token-out').style.display='block';
+  st.textContent='✓ Copy it now — it won’t be shown again.'; st.style.color='var(--text)';
+  refreshTokenState();
+};
+document.getElementById('s-token-del').onclick=async()=>{
+  if(!confirm('Revoke the share token? Shortcuts using it will stop working.')) return;
+  const r=await fetch('/api/share-token',{method:'DELETE'});
+  const st=document.getElementById('token-status');
+  st.textContent=r.ok?'✓ Revoked':'✗ '+r.status; st.style.color=r.ok?'var(--text)':'var(--danger)';
+  document.getElementById('s-token-out').style.display='none';
+  refreshTokenState();
 };
 
 // ── Boot ──────────────────────────────────────────────────────────────────────

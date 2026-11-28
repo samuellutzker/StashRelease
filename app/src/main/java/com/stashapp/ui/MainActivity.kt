@@ -461,6 +461,15 @@ class MainActivity : AppCompatActivity() {
         viewModel.setCloudOnly(item.id)
     }
 
+    /** Classify a selected item for the bulk "Remove locally only" flow. Performs the on-disk
+     *  media check, then defers the actual decision to the pure [BulkDeletePlan] (single source of
+     *  truth shared with the warning count below and unit-tested off-device). */
+    private fun bulkGhostAction(item: com.stashapp.data.StashItem): BulkDeletePlan.Action {
+        val mediaFilePresent =
+            item.mediaLocalPath.isNotBlank() && File(item.mediaLocalPath).exists()
+        return BulkDeletePlan.actionFor(item, mediaFilePresent)
+    }
+
     /** "Remove locally only" for a link's downloaded media: drop the local media (+ poster) but keep
      *  the link (content = URL) and its server copy. Must NOT clear content like ghostItem does. */
     private fun ghostLinkMedia(item: com.stashapp.data.StashItem) {
@@ -480,7 +489,11 @@ class MainActivity : AppCompatActivity() {
             adapter.currentList.filterIsInstance<StashListItem.Entry>().find { it.item.id == id }?.item
         }
         val hasFileItems = selectedItems.any { it.type !in listOf("link", "text") }
-        val allCloudOnly = hasFileItems && selectedItems.filter { it.type !in listOf("link", "text") }.all { !it.fileLocal }
+        // Whether ANY selected item actually has local content "Remove locally only" could keep
+        // (a downloaded file, or a link with downloaded media) — not just plain files. Selecting
+        // links-only used to skip the ghost option entirely even when their media was downloaded
+        // (bug: dialog gated on hasFileItems, ignoring GHOST_LINK_MEDIA candidates).
+        val anyLocalContent = selectedItems.any { bulkGhostAction(it) != BulkDeletePlan.Action.FULL_DELETE }
 
         fun doBulkFull() {
             // Delete sequentially and AWAIT each row removal, then sweep orphaned files so the
@@ -502,10 +515,12 @@ class MainActivity : AppCompatActivity() {
         }
         fun doBulkGhost() {
             selectedItems.forEach { item ->
-                if (item.type !in listOf("link", "text")) {
-                    ghostItem(item)
-                } else {
-                    performFullDelete(item)
+                when (bulkGhostAction(item)) {
+                    BulkDeletePlan.Action.GHOST_FILE -> ghostItem(item)
+                    // A link whose media was downloaded: drop only the local copy, keep it server-side
+                    // (matches the single-item swipe path). Full delete here would be data loss.
+                    BulkDeletePlan.Action.GHOST_LINK_MEDIA -> ghostLinkMedia(item)
+                    BulkDeletePlan.Action.FULL_DELETE -> performFullDelete(item)
                 }
             }
             actionMode?.finish()
@@ -513,7 +528,12 @@ class MainActivity : AppCompatActivity() {
 
         // Items with no local copy (links, text, cloud-only files) cannot be kept "locally only" —
         // they will be permanently deleted from the server if the user picks "Remove locally only".
-        val noLocalCount = selectedItems.count { it.type in listOf("link", "text") || !it.fileLocal }
+        // A link with downloaded media DOES have a local copy (it is kept server-side), so it is
+        // excluded from the count.
+        val noLocalCount = selectedItems.count {
+            (it.type in listOf("link", "text") || !it.fileLocal) &&
+                bulkGhostAction(it) != BulkDeletePlan.Action.GHOST_LINK_MEDIA
+        }
 
         val baseMessage = "This cannot be undone."
         val mixedWarning = if (noLocalCount > 0)
@@ -524,21 +544,16 @@ class MainActivity : AppCompatActivity() {
 
         val builder = AlertDialog.Builder(this)
             .setTitle("Delete $count item${if (count > 1) "s" else ""}?")
-        if (connected && allCloudOnly) {
+        if (connected && !anyLocalContent) {
             builder
                 .setMessage(baseMessage)
-                .setPositiveButton("Delete from cloud") { _, _ -> doBulkFull() }
+                .setPositiveButton(if (hasFileItems) "Delete from cloud" else "Remove everywhere") { _, _ -> doBulkFull() }
                 .setNegativeButton("Cancel", null)
-        } else if (connected && hasFileItems) {
+        } else if (connected) {
             builder
                 .setMessage(baseMessage + mixedWarning)
                 .setPositiveButton("Remove everywhere") { _, _ -> doBulkFull() }
                 .setNeutralButton("Remove locally only") { _, _ -> doBulkGhost() }
-                .setNegativeButton("Cancel", null)
-        } else if (connected) {
-            builder
-                .setMessage(baseMessage)
-                .setPositiveButton("Remove everywhere") { _, _ -> doBulkFull() }
                 .setNegativeButton("Cancel", null)
         } else {
             builder

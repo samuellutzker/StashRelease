@@ -12,6 +12,6 @@ interface ItemStore {
     suspend fun getByFileHash(hash: String): StashItem?
     suspend fun insert(item: StashItem): Long
     suspend fun updateSyncId(localId: Long, syncId: String)
-    suspend fun applyRemoteEdit(syncId: String, title: String, content: String, isPinned: Boolean, updatedAt: Long)
+    suspend fun applyRemoteEdit(edit: RemoteEdit)
     suspend fun hasDeleteTombstone(syncId: String): Boolean
 }

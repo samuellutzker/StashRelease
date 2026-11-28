@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -31,7 +31,51 @@ pub fn is_http_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://")
 }
 
-pub type Tx = mpsc::UnboundedSender<Message>;
+/// Per-connection queue capacities (CON-3). Control messages (sync events, replies) are small; a
+/// client that lets this many pile up isn't reading, and is disconnected rather than buffered for
+/// without bound — it reconnects and resyncs via SyncMeta, so nothing is lost.
+const CTRL_CAPACITY: usize = 1024;
+/// File chunks (256 KiB → ~350 KB base64 each) go through a small separate queue that the serving
+/// task waits on: real backpressure, so a slow client costs at most this many chunks of memory.
+const BULK_CAPACITY: usize = 4;
+/// Concurrent file serves per connection; further RequestFiles wait their turn.
+const MAX_SERVES_PER_CONN: usize = 2;
+/// After the read loop ends, how long the writer may keep flushing before it is cut off (CON-4).
+const WRITER_GRACE: Duration = Duration::from_secs(5);
+
+/// A connection's control-message sender. Never blocks: if the queue is full the client is
+/// kicked (see [`CTRL_CAPACITY`]).
+#[derive(Clone)]
+pub struct Tx {
+    inner: mpsc::Sender<Message>,
+    kick: tokio_util::sync::CancellationToken,
+}
+
+impl Tx {
+    fn new(inner: mpsc::Sender<Message>) -> Self {
+        Tx {
+            inner,
+            kick: tokio_util::sync::CancellationToken::new(),
+        }
+    }
+
+    /// Queue a message; false if the connection is gone or was just kicked for not reading.
+    pub fn send(&self, m: Message) -> bool {
+        match self.inner.try_send(m) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                if !self.kick.is_cancelled() {
+                    warn!(
+                        "client isn't reading ({CTRL_CAPACITY} messages queued) — disconnecting it"
+                    );
+                    self.kick.cancel();
+                }
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+}
 
 pub struct ClientRegistry {
     clients: Mutex<HashMap<Uuid, Tx>>,
@@ -40,6 +84,12 @@ pub struct ClientRegistry {
     /// handle). Shared across all sessions so the state can be broadcast, resent on connect,
     /// deduplicated, and aborted (e.g. when the item is deleted mid-fetch).
     active_fetches: Mutex<HashMap<String, Option<tokio::task::AbortHandle>>>,
+    /// In-flight `yt-dlp -J` format scans keyed by URL, with everyone waiting for the result
+    /// (RUST-9: repeated ListFormats for the same link share one subprocess).
+    format_scans: Mutex<HashMap<String, Vec<(Tx, String)>>>,
+    /// Last media-fetch failure per item id, for clients that can't receive MediaError over a
+    /// socket (the web app polls it). Cleared when a new fetch starts or one succeeds.
+    fetch_errors: Mutex<HashMap<String, String>>,
 }
 
 impl ClientRegistry {
@@ -47,7 +97,53 @@ impl ClientRegistry {
         Self {
             clients: Mutex::new(HashMap::new()),
             active_fetches: Mutex::new(HashMap::new()),
+            format_scans: Mutex::new(HashMap::new()),
+            fetch_errors: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn set_fetch_error(&self, id: &str, message: Option<String>) {
+        let mut e = self.fetch_errors.lock().unwrap_or_else(|e| e.into_inner());
+        match message {
+            Some(m) => {
+                e.insert(id.to_string(), m);
+            }
+            None => {
+                e.remove(id);
+            }
+        }
+    }
+
+    pub fn fetch_errors(&self) -> HashMap<String, String> {
+        self.fetch_errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Register interest in the formats of `url`. True if the caller should start the scan;
+    /// false if one is already running (the caller is answered when it finishes).
+    pub fn join_format_scan(&self, url: &str, tx: Tx, id: String) -> bool {
+        let mut scans = self.format_scans.lock().unwrap_or_else(|e| e.into_inner());
+        match scans.get_mut(url) {
+            Some(waiters) => {
+                waiters.push((tx, id));
+                false
+            }
+            None => {
+                scans.insert(url.to_string(), vec![(tx, id)]);
+                true
+            }
+        }
+    }
+
+    /// End the scan of `url`, returning everyone waiting for its result.
+    pub fn finish_format_scan(&self, url: &str) -> Vec<(Tx, String)> {
+        self.format_scans
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(url)
+            .unwrap_or_default()
     }
 
     /// Reserve a media fetch for `id`. Returns true if newly reserved; false if one is already in
@@ -176,12 +272,212 @@ impl Drop for FetchGuard {
     }
 }
 
+/// What a media fetch needs from the server, shared by the WebSocket and web-app entry points.
+pub struct MediaCtx {
+    pub db: Arc<Database>,
+    pub data_dir: Arc<String>,
+    pub registry: Arc<ClientRegistry>,
+    pub mirror_tx: MirrorTx,
+    /// Who asked, for log lines (peer address or "web").
+    pub label: String,
+}
+
+pub struct MediaRequest {
+    pub id: String,
+    pub url: String,
+    pub height: Option<u32>,
+    pub audio_only: bool,
+    pub format_id: Option<String>,
+}
+
+/// Start a server-side media fetch (yt-dlp) for a link item. Validation failures come back as
+/// `Err` before anything starts; the fetch itself runs in the background. Progress reaches every
+/// client via the MediaFetchStarted/Ended/Ready broadcasts; failures go to `requester` (if any) and
+/// are recorded in the registry for pollers. A fetch already running for the id is not restarted.
+pub async fn start_media_fetch(
+    ctx: MediaCtx,
+    req: MediaRequest,
+    requester: Option<Tx>,
+) -> Result<(), String> {
+    let MediaCtx {
+        db,
+        data_dir,
+        registry,
+        mirror_tx,
+        label,
+    } = ctx;
+    let MediaRequest {
+        id,
+        url,
+        height,
+        audio_only,
+        format_id,
+    } = req;
+    // yt-dlp/ffmpeg are optional deps — tell the client cleanly if absent.
+    crate::media::availability()?;
+    if !is_http_url(&url) {
+        return Err("invalid url".into());
+    }
+    // Only attach media to a link the server actually knows about.
+    let id2 = id.clone();
+    if !matches!(
+        on_db(&db, move |db| db.get_item(&id2)).await,
+        Ok(Some(it)) if it.item_type == "link"
+    ) {
+        return Err("unknown or non-link item".into());
+    }
+    // Dedup: if a fetch for this item is already running, don't start another (that is what broke
+    // the yt-dlp pipeline when two downloads raced). The client still sees the in-progress state
+    // from the earlier MediaFetchStarted broadcast.
+    if !registry.begin_fetch(&id) {
+        info!("[{label}] media fetch already in progress for {id}, ignoring duplicate");
+        if let Some(tx) = &requester {
+            send_msg(tx, &ServerMsg::MediaFetchStarted { id });
+        }
+        return Ok(());
+    }
+    info!("[{label}] media fetch begins for {id}: audio_only={audio_only} height={height:?} format_id={format_id:?}");
+    registry.set_fetch_error(&id, None);
+    registry.broadcast_all(&ServerMsg::MediaFetchStarted { id: id.clone() });
+    let fetch_id = id.clone();
+    let registry2 = Arc::clone(&registry);
+    let fail = {
+        let registry = Arc::clone(&registry);
+        move |id: String, message: String| {
+            registry.set_fetch_error(&id, Some(message.clone()));
+            if let Some(tx) = &requester {
+                send_msg(tx, &ServerMsg::MediaError { id, message });
+            }
+        }
+    };
+    let handle = tokio::spawn(async move {
+        // Guard clears the reservation + broadcasts MediaFetchEnded on ANY exit (success, early
+        // return, or panic/abort), so the slot can't leak (CON-6).
+        let _fetch_guard = FetchGuard {
+            registry: Arc::clone(&registry2),
+            id: id.clone(),
+        };
+        // SSRF guard: resolve the host and reject private/loopback/link-local/CGNAT/ULA targets
+        // BEFORE acquiring a fetch permit or shelling out to yt-dlp. Runs inside the spawned task so
+        // a slow/hanging DNS lookup only delays this one fetch.
+        if !crate::media::url_target_is_public(&url).await {
+            fail(id, "refusing to fetch a private or loopback address".into());
+            return;
+        }
+        // Cap concurrent yt-dlp fetches so several downloads started at once don't burst YouTube
+        // into rate-limiting (429). Waiting inside this task keeps a queued fetch cancelable — a
+        // delete's AbortHandle::abort() drops the task, and the FetchGuard cleans up.
+        let _fetch_permit = crate::media::acquire_fetch_permit().await;
+        let workdir = PathBuf::from(data_dir.as_str()).join("media_work");
+        let result = crate::media::fetch(
+            &id,
+            &url,
+            height,
+            audio_only,
+            format_id.as_deref(),
+            &workdir,
+        )
+        .await;
+        match result {
+            Ok((path, mime)) => {
+                // The item may have been deleted while the fetch ran — don't finalize media for a
+                // gone item: that would orphan the file and resurrect it via MediaReady (CON-2).
+                let id2 = id.clone();
+                if !matches!(
+                    on_db(&db, move |db| db.get_item(&id2)).await,
+                    Ok(Some(it)) if it.item_type == "link"
+                ) {
+                    let _ = tokio::fs::remove_file(&path).await;
+                    info!(
+                        "[{label}] media fetch for {id} finished but the item is gone — discarding"
+                    );
+                    return;
+                }
+                let dest = PathBuf::from(data_dir.as_str()).join("files").join(&id);
+                // rename fails across filesystems (yt-dlp may have expanded ~ to a different mount
+                // than data_dir) — fall back to copy + remove.
+                if tokio::fs::rename(&path, &dest).await.is_err() {
+                    let copied = tokio::fs::copy(&path, &dest).await;
+                    let _ = tokio::fs::remove_file(&path).await;
+                    if let Err(e) = copied {
+                        error!("[{label}] media finalize error for {id}: {e}");
+                        fail(id, format!("failed to store media: {e}"));
+                        return;
+                    }
+                }
+                let size = tokio::fs::metadata(&dest)
+                    .await
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                let (id2, mime2) = (id.clone(), mime.clone());
+                let set = on_db(&db, move |db| {
+                    let _ = db.set_mime_type(&id2, &mime2);
+                    db.set_has_file(&id2, true)
+                })
+                .await;
+                if let Err(e) = set {
+                    error!("[{label}] set_has_file failed for fetched media {id}: {e}");
+                }
+                let _ = mirror_tx.send(crate::mirror::MirrorEvent::FileAvailable(id.clone()));
+                info!("[{label}] media stored for {id}: {size} bytes ({mime})");
+                // broadcast_all (not except): the requester also needs to flip to the "media on
+                // server" state, and other clients update has_file + mime.
+                registry2.broadcast_all(&ServerMsg::MediaReady {
+                    id,
+                    mime_type: mime,
+                    size,
+                });
+            }
+            Err(message) => {
+                warn!("[{label}] media fetch failed for {id}: {message}");
+                fail(id, message);
+            }
+        }
+    });
+    // Store the abort handle so a delete can cancel the fetch (kill_on_drop then reaps
+    // yt-dlp/ffmpeg).
+    registry.set_fetch_handle(&fetch_id, handle.abort_handle());
+    Ok(())
+}
+
+/// Drops a format-scan reservation on any task exit (see `join_format_scan`).
+struct FormatScanGuard {
+    registry: Arc<ClientRegistry>,
+    url: String,
+}
+
+impl Drop for FormatScanGuard {
+    fn drop(&mut self) {
+        self.registry.finish_format_scan(&self.url);
+    }
+}
+
+/// Run a database call on the blocking pool (CON-5): SQLite work behind the global connection
+/// mutex must not occupy an async worker thread while other sessions wait on it.
+async fn on_db<T, F>(db: &Arc<Database>, f: F) -> T
+where
+    T: Send + 'static,
+    F: FnOnce(&Database) -> T + Send + 'static,
+{
+    let db = Arc::clone(db);
+    tokio::task::spawn_blocking(move || f(&db))
+        .await
+        .expect("database task panicked")
+}
+
 fn send_msg(tx: &Tx, msg: &ServerMsg) {
     let Ok(text) = serde_json::to_string(msg) else {
         error!("serialize error in send_msg");
         return;
     };
     let _ = tx.send(Message::Text(text.into()));
+}
+
+/// Queue a file-transfer message on the bulk channel, waiting for room. Err = client gone
+/// (RUST-11: the serve loop stops instead of reading the rest of the file for nobody).
+async fn send_bulk(bulk: &mpsc::Sender<Message>, msg: &ServerMsg) -> Result<(), ()> {
+    let text = serde_json::to_string(msg).map_err(|_| ())?;
+    bulk.send(Message::Text(text.into())).await.map_err(|_| ())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -191,7 +487,7 @@ pub async fn run<S>(
     db: Arc<Database>,
     registry: Arc<ClientRegistry>,
     upload_registry: Arc<UploadRegistry>,
-    password_hash: Arc<RwLock<String>>,
+    auth_store: Arc<auth::AuthStore>,
     data_dir: Arc<String>,
     max_file_size_mb: u64,
     mirror_tx: MirrorTx,
@@ -201,22 +497,40 @@ pub async fn run<S>(
 {
     let max_chunks = (max_file_size_mb * 1024 * 1024 / crate::constants::CHUNK_SIZE).max(1) as u32;
     let (mut ws_tx, mut ws_rx) = ws.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Message>(CTRL_CAPACITY);
+    let (bulk_tx, mut bulk_rx) = mpsc::channel::<Message>(BULK_CAPACITY);
+    let tx = Tx::new(ctrl_tx);
+    let serve_permits = Arc::new(tokio::sync::Semaphore::new(MAX_SERVES_PER_CONN));
 
-    let write_task = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
+    // Writer: control messages first, so sync events aren't stuck behind a large file transfer.
+    // Messages that must stay ordered relative to file chunks (FileTransferComplete) use bulk too.
+    let mut write_task = tokio::spawn(async move {
+        let (mut ctrl_open, mut bulk_open) = (true, true);
+        while ctrl_open || bulk_open {
+            let msg = tokio::select! {
+                biased;
+                m = ctrl_rx.recv(), if ctrl_open => match m {
+                    Some(m) => m,
+                    None => { ctrl_open = false; continue; }
+                },
+                m = bulk_rx.recv(), if bulk_open => match m {
+                    Some(m) => m,
+                    None => { bulk_open = false; continue; }
+                },
+            };
             if ws_tx.send(msg).await.is_err() {
                 break;
             }
         }
     });
 
-    // Send challenge (nonce retained for forward compatibility; not used in current HMAC-less auth).
+    // Challenge: a fresh nonce per connection, plus the SCRAM parameters when a verifier exists.
     let nonce = Uuid::new_v4().to_string();
     send_msg(
         &tx,
         &ServerMsg::Challenge {
             nonce: nonce.clone(),
+            scram: auth_store.challenge_params(),
         },
     );
 
@@ -226,53 +540,76 @@ pub async fn run<S>(
     if !rate_limiter.check(ip) {
         warn!("[{addr}] auth rate-limited");
         send_msg(&tx, &ServerMsg::AuthFail);
-        let _ = write_task.await;
+        drop((tx, bulk_tx));
+        let _ = timeout(WRITER_GRACE, write_task).await;
         return;
     }
 
-    // Wait for auth (5-second timeout)
-    let auth_result = timeout(Duration::from_secs(5), async {
+    // Wait for auth. Some((known_ids, server_signature)) on success.
+    // 20 s: a device's first SCRAM login runs PBKDF2 (600k iterations) before it can answer.
+    let auth_result = timeout(Duration::from_secs(20), async {
         while let Some(Ok(msg)) = ws_rx.next().await {
-            if let Message::Text(text) = msg {
-                if let Ok(ClientMsg::Auth {
-                    hash: auth_hash,
-                    known_ids,
-                }) = serde_json::from_str::<ClientMsg>(&text)
-                {
-                    let stored = password_hash
-                        .read()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone();
-                    if auth::verify_hash(&stored, &auth_hash) {
-                        return Some(known_ids);
-                    } else {
-                        return None;
-                    }
-                }
+            let Message::Text(text) = msg else { continue };
+            let Ok(ClientMsg::Auth {
+                hash,
+                client_nonce,
+                proof,
+                known_ids,
+            }) = serde_json::from_str::<ClientMsg>(&text)
+            else {
+                continue;
+            };
+            if let (Some(cn), Some(proof)) = (client_nonce, proof) {
+                // SCRAM: nothing replayable crossed the wire.
+                return auth_store
+                    .verify_scram(&nonce, &cn, &proof)
+                    .map(|sig| (known_ids, Some(sig)));
             }
+            // Legacy: the raw SHA-256 hex (older apps / mirror peers).
+            return match auth_store.verify_legacy_bounded(&hash).await {
+                auth::LegacyOutcome::Ok => {
+                    warn!(
+                        "[{addr}] legacy (replayable) login — update this device's Stash app; \
+                         set allow_legacy_auth = false once all devices are updated"
+                    );
+                    auth_store.upgrade_from_legacy(hash);
+                    Some((known_ids, None))
+                }
+                auth::LegacyOutcome::Disabled => {
+                    warn!("[{addr}] rejected legacy login (allow_legacy_auth = false) — this device's app needs an update");
+                    None
+                }
+                auth::LegacyOutcome::Rejected => None,
+            };
         }
         None
     })
     .await
     .unwrap_or(None);
 
-    let known_ids = match auth_result {
-        Some(ids) => {
+    let (known_ids, server_signature) = match auth_result {
+        Some(ok) => {
             rate_limiter.record_success(ip);
-            ids
+            ok
         }
         None => {
             rate_limiter.record_failure(ip);
             send_msg(&tx, &ServerMsg::AuthFail);
-            let _ = write_task.await;
+            drop((tx, bulk_tx));
+            let _ = timeout(WRITER_GRACE, write_task).await;
             return;
         }
     };
 
-    send_msg(&tx, &ServerMsg::AuthOk);
-    info!("[{addr}] authenticated");
+    let method = if server_signature.is_some() {
+        "scram"
+    } else {
+        "legacy"
+    };
+    send_msg(&tx, &ServerMsg::AuthOk { server_signature });
+    info!("[{addr}] authenticated ({method})");
 
-    match db.list_items() {
+    match on_db(&db, |db| db.list_items()).await {
         Ok(mut items) => {
             // Strip thumbnail_b64 for items the client already has to reduce reconnect bandwidth.
             let known_set: std::collections::HashSet<&str> =
@@ -290,7 +627,7 @@ pub async fn run<S>(
     // Replay tombstones so the client drops any locally-held deleted items BEFORE it sends
     // its own SyncMeta back. Without this, an offline client that still holds a deleted item
     // would re-sync it and resurrect it for everyone.
-    if let Ok(tombstones) = db.list_tombstones() {
+    if let Ok(tombstones) = on_db(&db, |db| db.list_tombstones()).await {
         for (id, _) in tombstones {
             send_msg(&tx, &ServerMsg::ItemDeleted { id });
         }
@@ -309,7 +646,13 @@ pub async fn run<S>(
     let client_id = Uuid::new_v4();
     registry.register(client_id, tx.clone());
 
-    'msg: while let Some(Ok(msg)) = ws_rx.next().await {
+    let kick = tx.kick.clone();
+    'msg: loop {
+        let next = tokio::select! {
+            m = ws_rx.next() => m,
+            _ = kick.cancelled() => break 'msg,
+        };
+        let Some(Ok(msg)) = next else { break };
         match msg {
             Message::Text(text) => {
                 let parsed: Result<ClientMsg, _> = serde_json::from_str(&text);
@@ -317,24 +660,37 @@ pub async fn run<S>(
                     Ok(ClientMsg::SyncMeta { items }) => {
                         // Bulk reconcile on (re)connect. Newly inserted or newer-edited items are
                         // propagated to other clients + the mirror so offline changes catch up.
-                        let thumb_present: std::collections::HashMap<String, bool> = db
-                            .list_items()
-                            .unwrap_or_default()
+                        let items: Vec<crate::protocol::Item> = items
                             .into_iter()
-                            .map(|i| (i.id.clone(), !i.thumbnail_b64.is_empty()))
+                            .filter(|item| {
+                                let ok = is_valid_uuid(&item.id);
+                                if !ok {
+                                    warn!("[{addr}] sync_meta: skipping item with invalid id");
+                                }
+                                ok
+                            })
                             .collect();
-                        for item in items {
-                            if !is_valid_uuid(&item.id) {
-                                warn!("[{addr}] sync_meta: skipping item with invalid id");
-                                continue;
-                            }
-                            // Fill a missing thumbnail without disturbing metadata timestamps.
-                            if !item.thumbnail_b64.is_empty()
-                                && matches!(thumb_present.get(&item.id), Some(false))
-                            {
-                                let _ = db.update_thumbnail(&item.id, &item.thumbnail_b64);
-                            }
-                            match db.upsert_item(&item) {
+                        // One blocking call for the whole batch; looks up only which ids have a
+                        // thumbnail instead of loading every row with its thumbnail (CON-5).
+                        let results = on_db(&db, move |db| {
+                            let thumb_present = db.thumbnail_presence().unwrap_or_default();
+                            items
+                                .into_iter()
+                                .map(|item| {
+                                    // Fill a missing thumbnail without disturbing metadata timestamps.
+                                    if !item.thumbnail_b64.is_empty()
+                                        && matches!(thumb_present.get(&item.id), Some(false))
+                                    {
+                                        let _ = db.update_thumbnail(&item.id, &item.thumbnail_b64);
+                                    }
+                                    let r = db.upsert_item(&item);
+                                    (item, r)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .await;
+                        for (item, result) in results {
+                            match result {
                                 Ok(UpsertResult::Inserted) | Ok(UpsertResult::Updated) => {
                                     let _ = mirror_tx.send(
                                         crate::mirror::MirrorEvent::ItemUpserted(item.clone()),
@@ -359,7 +715,8 @@ pub async fn run<S>(
                             );
                             continue 'msg;
                         }
-                        match db.upsert_item(&item) {
+                        let item2 = item.clone();
+                        match on_db(&db, move |db| db.upsert_item(&item2)).await {
                             Ok(r @ (UpsertResult::Inserted | UpsertResult::Updated)) => {
                                 let verb = if r == UpsertResult::Inserted {
                                     "added"
@@ -396,7 +753,8 @@ pub async fn run<S>(
                         // a re-delivered/echoed delete. We still run the (idempotent) local cleanup
                         // below, but must NOT re-forward to the mirror or re-broadcast, or a two-way
                         // mirror would ping-pong the delete forever (see db::delete_item).
-                        let changed = match db.delete_item(&id) {
+                        let id2 = id.clone();
+                        let changed = match on_db(&db, move |db| db.delete_item(&id2)).await {
                             Ok(c) => c,
                             Err(e) => {
                                 warn!("[{addr}] delete error for {id}: {e}");
@@ -436,7 +794,11 @@ pub async fn run<S>(
                         // doesn't re-stream it. The upload registry's resume state is cleaned up on
                         // finalize, so without this it would return 0 and the whole file would be
                         // re-uploaded on the next reconnect/sync.
-                        let already_have = matches!(db.get_item(&id), Ok(Some(it)) if it.has_file);
+                        let id2 = id.clone();
+                        let already_have = matches!(
+                            on_db(&db, move |db| db.get_item(&id2)).await,
+                            Ok(Some(it)) if it.has_file
+                        );
                         let received = if already_have {
                             info!("[{addr}] upload query for {id}: already stored, reporting complete");
                             total
@@ -463,9 +825,15 @@ pub async fn run<S>(
                             continue 'msg;
                         }
                         let tx2 = tx.clone();
+                        let bulk2 = bulk_tx.clone();
+                        let permits = Arc::clone(&serve_permits);
                         let data_dir2 = Arc::clone(&data_dir);
                         let db2 = Arc::clone(&db);
                         tokio::spawn(async move {
+                            // Cap concurrent serves per connection (CON-3); the rest queue here.
+                            let Ok(_permit) = permits.acquire_owned().await else {
+                                return;
+                            };
                             let path = PathBuf::from(data_dir2.as_str()).join("files").join(&id);
                             match tokio::fs::File::open(&path).await {
                                 Ok(mut file) => {
@@ -494,16 +862,20 @@ pub async fn run<S>(
                                                     &base64::engine::general_purpose::STANDARD,
                                                     &buf[..n],
                                                 );
-                                                send_msg(
-                                                    &tx2,
+                                                let sent = send_bulk(
+                                                    &bulk2,
                                                     &ServerMsg::FileChunk {
                                                         id: id.clone(),
                                                         chunk: encoded,
                                                         index: chunk_idx,
                                                         total,
                                                     },
-                                                );
-                                                tokio::task::yield_now().await;
+                                                )
+                                                .await;
+                                                if sent.is_err() {
+                                                    info!("[{addr}] client gone, stopped serving {id}");
+                                                    return;
+                                                }
                                                 chunk_idx += 1;
                                             }
                                             Err(e) => {
@@ -512,14 +884,18 @@ pub async fn run<S>(
                                             }
                                         }
                                     }
-                                    send_msg(&tx2, &ServerMsg::FileTransferComplete { id });
+                                    // On the bulk queue, so it can't overtake the last chunks.
+                                    let _ =
+                                        send_bulk(&bulk2, &ServerMsg::FileTransferComplete { id })
+                                            .await;
                                 }
                                 Err(e) => {
                                     // Distinguish a genuinely-deleted item from one that's just
                                     // not-yet-available (e.g. mirror hasn't pulled the file yet).
                                     // If the item is gone from the DB entirely, tell the client to
                                     // drop its orphaned cloud-only entry instead of retrying forever.
-                                    match db2.get_item(&id) {
+                                    let id2 = id.clone();
+                                    match on_db(&db2, move |db| db.get_item(&id2)).await {
                                         Ok(None) => {
                                             warn!("[{addr}] file requested for unknown item {id} — telling client to delete");
                                             send_msg(&tx2, &ServerMsg::ItemDeleted { id });
@@ -630,12 +1006,17 @@ pub async fn run<S>(
                                 }
                             }
 
-                            if let Err(e) = db.set_has_file(&id, true) {
+                            let id2 = id.clone();
+                            let (set, item) = on_db(&db, move |db| {
+                                (db.set_has_file(&id2, true), db.get_item(&id2))
+                            })
+                            .await;
+                            if let Err(e) = set {
                                 error!("[{addr}] set_has_file failed for {id}: {e} — file is on disk but flagged absent, client may re-upload");
                             }
                             let _ = mirror_tx
                                 .send(crate::mirror::MirrorEvent::FileAvailable(id.clone()));
-                            if let Ok(Some(item)) = db.get_item(&id) {
+                            if let Ok(Some(item)) = item {
                                 registry
                                     .broadcast_except(&client_id, &ServerMsg::ItemAdded { item });
                             }
@@ -663,26 +1044,40 @@ pub async fn run<S>(
                             );
                             continue 'msg;
                         }
-                        if !crate::media::url_target_is_public(&url).await {
-                            send_msg(
-                                &tx,
-                                &ServerMsg::MediaError {
-                                    id,
-                                    message: "refusing to fetch a private or loopback address"
-                                        .into(),
-                                },
-                            );
+                        // Join a scan already running for this URL instead of spawning another
+                        // yt-dlp (RUST-9).
+                        if !registry.join_format_scan(&url, tx.clone(), id) {
                             continue 'msg;
                         }
-                        let tx2 = tx.clone();
+                        let registry2 = Arc::clone(&registry);
                         tokio::spawn(async move {
-                            match crate::media::list_formats(&url).await {
-                                Ok(formats) => {
-                                    send_msg(&tx2, &ServerMsg::MediaFormats { id, formats })
-                                }
-                                Err(message) => {
-                                    send_msg(&tx2, &ServerMsg::MediaError { id, message })
-                                }
+                            // Clears the reservation even if this task panics, so the URL can't
+                            // stay "in flight" forever.
+                            let _guard = FormatScanGuard {
+                                registry: Arc::clone(&registry2),
+                                url: url.clone(),
+                            };
+                            // SSRF guard runs inside the spawned task so a slow/hanging DNS
+                            // resolution can't stall the per-connection message loop (every other
+                            // inbound frame on this socket queues behind an inline await). Must
+                            // complete BEFORE list_formats ever shells out to yt-dlp.
+                            let result = if !crate::media::url_target_is_public(&url).await {
+                                Err("refusing to fetch a private or loopback address".to_string())
+                            } else {
+                                crate::media::list_formats(&url).await
+                            };
+                            for (t, id) in registry2.finish_format_scan(&url) {
+                                let msg = match &result {
+                                    Ok(formats) => ServerMsg::MediaFormats {
+                                        id,
+                                        formats: formats.clone(),
+                                    },
+                                    Err(message) => ServerMsg::MediaError {
+                                        id,
+                                        message: message.clone(),
+                                    },
+                                };
+                                send_msg(&t, &msg);
                             }
                         });
                     }
@@ -702,137 +1097,23 @@ pub async fn run<S>(
                             );
                             continue 'msg;
                         }
-                        // yt-dlp/ffmpeg are optional deps — tell the client cleanly if absent.
-                        if let Err(message) = crate::media::availability() {
+                        let ctx = MediaCtx {
+                            db: Arc::clone(&db),
+                            data_dir: Arc::clone(&data_dir),
+                            registry: Arc::clone(&registry),
+                            mirror_tx: mirror_tx.clone(),
+                            label: addr.to_string(),
+                        };
+                        let req = MediaRequest {
+                            id: id.clone(),
+                            url,
+                            height,
+                            audio_only,
+                            format_id,
+                        };
+                        if let Err(message) = start_media_fetch(ctx, req, Some(tx.clone())).await {
                             send_msg(&tx, &ServerMsg::MediaError { id, message });
-                            continue 'msg;
                         }
-                        if !is_http_url(&url) {
-                            send_msg(
-                                &tx,
-                                &ServerMsg::MediaError {
-                                    id,
-                                    message: "invalid url".into(),
-                                },
-                            );
-                            continue 'msg;
-                        }
-                        if !crate::media::url_target_is_public(&url).await {
-                            send_msg(
-                                &tx,
-                                &ServerMsg::MediaError {
-                                    id,
-                                    message: "refusing to fetch a private or loopback address"
-                                        .into(),
-                                },
-                            );
-                            continue 'msg;
-                        }
-                        // Only attach media to a link the server actually knows about.
-                        if !matches!(db.get_item(&id), Ok(Some(it)) if it.item_type == "link") {
-                            send_msg(
-                                &tx,
-                                &ServerMsg::MediaError {
-                                    id,
-                                    message: "unknown or non-link item".into(),
-                                },
-                            );
-                            continue 'msg;
-                        }
-                        // Dedup: if a fetch for this item is already running, don't start another (that
-                        // is what broke the yt-dlp pipeline when two downloads raced). The client still
-                        // sees the in-progress state from the earlier MediaFetchStarted broadcast.
-                        if !registry.begin_fetch(&id) {
-                            info!("[{addr}] media fetch already in progress for {id}, ignoring duplicate");
-                            send_msg(&tx, &ServerMsg::MediaFetchStarted { id });
-                            continue 'msg;
-                        }
-                        info!("[{addr}] media fetch begins for {id}: audio_only={audio_only} height={height:?} format_id={format_id:?}");
-                        registry.broadcast_all(&ServerMsg::MediaFetchStarted { id: id.clone() });
-                        let tx2 = tx.clone();
-                        let db2 = Arc::clone(&db);
-                        let data_dir2 = Arc::clone(&data_dir);
-                        let registry2 = Arc::clone(&registry);
-                        let mirror_tx2 = mirror_tx.clone();
-                        let fetch_id = id.clone();
-                        let handle = tokio::spawn(async move {
-                            // Guard clears the reservation + broadcasts MediaFetchEnded on ANY exit
-                            // (success, early return, or panic/abort), so the slot can't leak (CON-6).
-                            let _fetch_guard = FetchGuard {
-                                registry: Arc::clone(&registry2),
-                                id: id.clone(),
-                            };
-                            let workdir = PathBuf::from(data_dir2.as_str()).join("media_work");
-                            let result = crate::media::fetch(
-                                &id,
-                                &url,
-                                height,
-                                audio_only,
-                                format_id.as_deref(),
-                                &workdir,
-                            )
-                            .await;
-                            match result {
-                                Ok((path, mime)) => {
-                                    // The item may have been deleted while the fetch ran — a delete
-                                    // arriving before the abort handle was registered can't cancel
-                                    // this task. Don't finalize media for a gone item: that would
-                                    // orphan the file and resurrect it on other clients via
-                                    // MediaReady (CON-2).
-                                    if !matches!(db2.get_item(&id), Ok(Some(it)) if it.item_type == "link")
-                                    {
-                                        let _ = tokio::fs::remove_file(&path).await;
-                                        info!("[{addr}] media fetch for {id} finished but the item is gone — discarding");
-                                        return;
-                                    }
-                                    let dest =
-                                        PathBuf::from(data_dir2.as_str()).join("files").join(&id);
-                                    // rename fails across filesystems (yt-dlp may have expanded ~ to a
-                                    // different mount than data_dir) — fall back to copy + remove.
-                                    if tokio::fs::rename(&path, &dest).await.is_err() {
-                                        let copied = tokio::fs::copy(&path, &dest).await;
-                                        let _ = tokio::fs::remove_file(&path).await;
-                                        if let Err(e) = copied {
-                                            error!("[{addr}] media finalize error for {id}: {e}");
-                                            send_msg(
-                                                &tx2,
-                                                &ServerMsg::MediaError {
-                                                    id,
-                                                    message: format!("failed to store media: {e}"),
-                                                },
-                                            );
-                                            return;
-                                        }
-                                    }
-                                    let size = tokio::fs::metadata(&dest)
-                                        .await
-                                        .map(|m| m.len())
-                                        .unwrap_or(0);
-                                    let _ = db2.set_mime_type(&id, &mime);
-                                    if let Err(e) = db2.set_has_file(&id, true) {
-                                        error!("[{addr}] set_has_file failed for fetched media {id}: {e}");
-                                    }
-                                    let _ = mirror_tx2.send(
-                                        crate::mirror::MirrorEvent::FileAvailable(id.clone()),
-                                    );
-                                    info!("[{addr}] media stored for {id}: {size} bytes ({mime})");
-                                    // broadcast_all (not except): the requester also needs to flip to the
-                                    // "media on server" state, and other clients update has_file + mime.
-                                    registry2.broadcast_all(&ServerMsg::MediaReady {
-                                        id,
-                                        mime_type: mime,
-                                        size,
-                                    });
-                                }
-                                Err(message) => {
-                                    warn!("[{addr}] media fetch failed for {id}: {message}");
-                                    send_msg(&tx2, &ServerMsg::MediaError { id, message });
-                                }
-                            }
-                        });
-                        // Store the abort handle so a delete can cancel the fetch (kill_on_drop then
-                        // reaps yt-dlp/ffmpeg).
-                        registry.set_fetch_handle(&fetch_id, handle.abort_handle());
                     }
                     Ok(ClientMsg::Auth { .. }) => {}
                     Err(e) => warn!("[{addr}] parse error: {e}: {text}"),
@@ -847,14 +1128,76 @@ pub async fn run<S>(
     }
 
     registry.unregister(&client_id);
-    drop(tx);
-    let _ = write_task.await;
+    // Spawned tasks (file serves, media fetches) may still hold sender clones; don't wait for them
+    // (CON-4: a fetch can run for hours). Give the writer a moment to flush, then cut it off —
+    // that closes both queues, so any remaining serve loop stops at its next send.
+    drop((tx, bulk_tx));
+    if timeout(WRITER_GRACE, &mut write_task).await.is_err() {
+        write_task.abort();
+    }
 }
 
 // ── H2: UUID validation tests ─────────────────────────────────────────────────
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tx_kicks_a_client_that_stops_reading() {
+        // CON-3: a full control queue disconnects the client instead of buffering without bound.
+        let (inner, _rx) = mpsc::channel::<Message>(2);
+        let tx = Tx::new(inner);
+        assert!(tx.send(Message::Text("1".into())));
+        assert!(tx.send(Message::Text("2".into())));
+        assert!(!tx.kick.is_cancelled());
+        assert!(!tx.send(Message::Text("3".into())), "queue full");
+        assert!(tx.kick.is_cancelled(), "client must be kicked");
+    }
+
+    #[test]
+    fn tx_send_to_closed_connection_is_false_without_kick() {
+        let (inner, rx) = mpsc::channel::<Message>(2);
+        drop(rx);
+        let tx = Tx::new(inner);
+        assert!(!tx.send(Message::Text("x".into())));
+        assert!(!tx.kick.is_cancelled());
+    }
+
+    #[test]
+    fn format_scans_are_coalesced_per_url() {
+        // RUST-9: the first requester starts the scan; later ones just wait for its result.
+        let reg = ClientRegistry::new();
+        let mk = || Tx::new(mpsc::channel::<Message>(4).0);
+        assert!(reg.join_format_scan("https://y/1", mk(), "a".into()));
+        assert!(!reg.join_format_scan("https://y/1", mk(), "b".into()));
+        assert!(reg.join_format_scan("https://y/2", mk(), "c".into()));
+        let waiters: Vec<String> = reg
+            .finish_format_scan("https://y/1")
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect();
+        assert_eq!(waiters, vec!["a", "b"]);
+        // Finished → the next request starts a fresh scan.
+        assert!(reg.join_format_scan("https://y/1", mk(), "d".into()));
+    }
+
+    #[tokio::test]
+    async fn send_bulk_waits_for_room_and_fails_once_closed() {
+        let (bulk, mut rx) = mpsc::channel::<Message>(1);
+        let msg = ServerMsg::FileTransferComplete { id: "x".into() };
+        send_bulk(&bulk, &msg).await.unwrap();
+        // Queue full: the second send waits until the reader makes room.
+        let b2 = bulk.clone();
+        let m2 = msg.clone();
+        let pending = tokio::spawn(async move { send_bulk(&b2, &m2).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!pending.is_finished(), "must apply backpressure");
+        rx.recv().await.unwrap();
+        pending.await.unwrap().unwrap();
+        // Reader gone → Err, so a serve loop stops (RUST-11).
+        drop(rx);
+        assert!(send_bulk(&bulk, &msg).await.is_err());
+    }
 
     /// H2 — is_valid_uuid must accept proper UUIDs and reject path-traversal / arbitrary strings.
     /// The SyncMeta + PushItem + DeleteItem handlers all gate on this function before touching

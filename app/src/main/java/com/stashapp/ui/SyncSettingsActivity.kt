@@ -151,17 +151,35 @@ class SyncSettingsActivity : AppCompatActivity() {
         val scheme = if (useTls) "wss" else "ws"
         val req = Request.Builder().url("$scheme://$host:$port").build()
         val ws = client.newWebSocket(req, object : WebSocketListener() {
+            private var expectedSig: String? = null
             override fun onMessage(webSocket: WebSocket, text: String) {
                 val msg = com.stashapp.sync.ServerMsg.parse(text)
                 when (msg) {
                     is com.stashapp.sync.ServerMsg.Challenge -> {
-                        webSocket.send(com.stashapp.sync.ClientMsg.auth(pwHash))
+                        val reply = com.stashapp.sync.Scram.reply(
+                            pwHash, msg.nonce, msg.scram, emptyList(), scramRequired = false)
+                        if (reply == null) {
+                            result = "Server asked for unsafe login parameters — refusing"
+                            webSocket.close(1000, "bad scram params")
+                            latch.countDown()
+                        } else {
+                            expectedSig = reply.expectedServerSignature
+                            webSocket.send(reply.json)
+                        }
                     }
                     is com.stashapp.sync.ServerMsg.AuthOk -> {
+                        val sig = expectedSig
+                        if (sig != null && !com.stashapp.sync.Scram.signatureMatches(sig, msg.serverSignature)) {
+                            result = "Server could not prove it knows the password — not your server?"
+                            webSocket.close(1000, "bad server signature")
+                            latch.countDown()
+                            return
+                        }
+                        val login = if (sig != null) "secure login" else "legacy login — update the server"
                         result = if (useTls) {
                             val fp = com.stashapp.sync.SyncSettings.getCertFingerprint(this@SyncSettingsActivity)
-                            "Connected (TLS). Pinned cert:\n$fp\nVerify it matches the server."
-                        } else "Connected successfully"
+                            "Connected (TLS, $login). Pinned cert:\n$fp\nVerify it matches the server."
+                        } else "Connected successfully ($login)"
                         webSocket.close(1000, "test done")
                         latch.countDown()
                     }
@@ -181,7 +199,7 @@ class SyncSettingsActivity : AppCompatActivity() {
                 latch.countDown()
             }
         })
-        latch.await(8, TimeUnit.SECONDS)
+        latch.await(20, TimeUnit.SECONDS)  // first SCRAM login runs PBKDF2
         ws.cancel()
         return result
     }
@@ -206,7 +224,7 @@ class SyncSettingsActivity : AppCompatActivity() {
         val pwHash = if (password.isNotBlank()) SyncSettings.hashPassword(password)
                      else SyncSettings.getPasswordHash(this)
 
-        SyncSettings.save(this, enabled, host, port, pwHash, downloadAll, useTls)
+        SyncSettings.save(this, enabled, host, port, pwHash, downloadAll, useTls, passwordEntered = password.isNotBlank())
         (application as StashApp).syncClient.restart()
         Toast.makeText(this, if (enabled) "Sync enabled" else "Sync disabled", Toast.LENGTH_SHORT).show()
         finish()

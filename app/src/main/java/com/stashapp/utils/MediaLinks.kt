@@ -36,8 +36,26 @@ object MediaLinks {
         return raw?.takeIf { ID_RE.matches(it) }
     }
 
-    /** Whether [url] can be shown in the in-app embedded player. */
-    fun isEmbeddableVideo(url: String): Boolean = youTubeId(url) != null
+    /**
+     * Hosts whose links yt-dlp can download server-side. The server is generic (it hands any URL to
+     * yt-dlp), so this list is purely the client-side gate that decides when to offer the media
+     * "Download…" UI. Curated to public, no-login, well-supported platforms to avoid offering the
+     * button on plain article/text links. Only YouTube also gets an in-app thumbnail preview
+     * (see [youTubeId]); the rest are download-only.
+     */
+    private val STREAM_HOSTS = setOf(
+        "youtube.com", "youtu.be",
+        "vimeo.com", "dailymotion.com", "dai.ly", "streamable.com",
+        "twitter.com", "x.com", "reddit.com", "redd.it", "tiktok.com",
+        "twitch.tv", "soundcloud.com", "bandcamp.com",
+    )
+
+    /** Whether [url] points at a stream we can download (via yt-dlp) and therefore show media UI for. */
+    fun isEmbeddableVideo(url: String): Boolean {
+        val host = runCatching { URI(url.trim()).host }.getOrNull()
+            ?.lowercase()?.removePrefix("www.") ?: return false
+        return STREAM_HOSTS.any { host == it || host.endsWith(".$it") }
+    }
 
     private fun queryParam(rawQuery: String?, key: String): String? =
         rawQuery?.split('&')?.firstNotNullOfOrNull { pair ->

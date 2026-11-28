@@ -68,8 +68,10 @@ data class MediaFormat(
 }
 
 sealed class ServerMsg {
-    data class Challenge(val nonce: String) : ServerMsg()
-    object AuthOk : ServerMsg()
+    /** [scram] is null when the server has no SCRAM verifier yet (or predates SCRAM). */
+    data class Challenge(val nonce: String, val scram: Scram.Params? = null) : ServerMsg()
+    /** [serverSignature] is set when we logged in with SCRAM; it must match what we expect. */
+    data class AuthOk(val serverSignature: String? = null) : ServerMsg()
     object AuthFail : ServerMsg()
     data class SyncMeta(val items: List<SyncItem>) : ServerMsg()
     data class ItemAdded(val item: SyncItem) : ServerMsg()
@@ -101,8 +103,15 @@ sealed class ServerMsg {
         fun parse(text: String): ServerMsg {
             val o = runCatching { JSONObject(text) }.getOrNull() ?: return Unknown
             return when (o.optString("type")) {
-                "challenge" -> Challenge(o.getString("nonce"))
-                "auth_ok" -> AuthOk
+                "challenge" -> Challenge(
+                    o.getString("nonce"),
+                    o.optJSONObject("scram")?.let { sc ->
+                        val salt = sc.optString("salt")
+                        val iters = sc.optInt("iterations", 0)
+                        if (salt.isNotEmpty() && iters > 0) Scram.Params(salt, iters) else null
+                    }
+                )
+                "auth_ok" -> AuthOk(if (o.isNull("server_signature")) null else o.optString("server_signature"))
                 "auth_fail" -> AuthFail
                 "sync_meta" -> SyncMeta(SyncItem.listFromJson(o.getJSONArray("items")))
                 "item_added" -> ItemAdded(SyncItem.fromJson(o.getJSONObject("item")))
@@ -138,9 +147,18 @@ sealed class ServerMsg {
 }
 
 object ClientMsg {
+    /** Legacy login: the raw SHA-256 hex (replayable). Only for servers that don't offer SCRAM. */
     fun auth(hash: String, knownIds: List<String> = emptyList()) = JSONObject().apply {
         put("type", "auth")
         put("hash", hash)
+        if (knownIds.isNotEmpty()) put("known_ids", JSONArray(knownIds))
+    }.toString()
+
+    /** SCRAM login (see [Scram]). */
+    fun authScram(clientNonce: String, proof: String, knownIds: List<String> = emptyList()) = JSONObject().apply {
+        put("type", "auth")
+        put("client_nonce", clientNonce)
+        put("proof", proof)
         if (knownIds.isNotEmpty()) put("known_ids", JSONArray(knownIds))
     }.toString()
 

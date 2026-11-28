@@ -3,8 +3,10 @@ import Foundation
 /// Messages received from the server. Mirrors Rust `protocol::ServerMsg`
 /// (serde tagged enum, `type` discriminator, snake_case).
 enum ServerMessage {
-    case challenge(nonce: String)
-    case authOk
+    /// `scram` is nil when the server has no SCRAM verifier yet (or predates SCRAM).
+    case challenge(nonce: String, scram: Scram.Params?)
+    /// `serverSignature` is set when we logged in with SCRAM; it must match what we expect.
+    case authOk(serverSignature: String?)
     case authFail
     case syncMeta(items: [SyncItem])
     case itemAdded(item: SyncItem)
@@ -27,8 +29,15 @@ enum ServerMessage {
         func int(_ k: String) -> Int { (obj[k] as? NSNumber)?.intValue ?? 0 }
 
         switch type {
-        case "challenge": return .challenge(nonce: str("nonce"))
-        case "auth_ok": return .authOk
+        case "challenge":
+            var params: Scram.Params?
+            if let sc = obj["scram"] as? [String: Any],
+               let salt = sc["salt"] as? String, !salt.isEmpty,
+               let iters = (sc["iterations"] as? NSNumber)?.intValue, iters > 0 {
+                params = Scram.Params(salt: salt, iterations: iters)
+            }
+            return .challenge(nonce: str("nonce"), scram: params)
+        case "auth_ok": return .authOk(serverSignature: obj["server_signature"] as? String)
         case "auth_fail": return .authFail
         case "sync_meta":
             let items = decodeItems(obj["items"])
@@ -63,7 +72,10 @@ enum ServerMessage {
 
 /// Messages sent to the server. Mirrors Rust `protocol::ClientMsg`.
 enum ClientMessage {
+    /// Legacy login: the raw SHA-256 hex (replayable). Only for servers that don't offer SCRAM.
     case auth(hash: String, knownIds: [String])
+    /// SCRAM login (see `Scram`).
+    case authScram(clientNonce: String, proof: String, knownIds: [String])
     case syncMeta(items: [SyncItem])
     case pushItem(item: SyncItem)
     case deleteItem(id: String)
@@ -77,6 +89,9 @@ enum ClientMessage {
         switch self {
         case let .auth(hash, knownIds):
             obj = ["type": "auth", "hash": hash]
+            if !knownIds.isEmpty { obj["known_ids"] = knownIds }
+        case let .authScram(clientNonce, proof, knownIds):
+            obj = ["type": "auth", "client_nonce": clientNonce, "proof": proof]
             if !knownIds.isEmpty { obj["known_ids"] = knownIds }
         case let .syncMeta(items):
             obj = ["type": "sync_meta", "items": items.map { $0.asDictionary() }]

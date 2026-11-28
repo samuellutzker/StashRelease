@@ -30,24 +30,9 @@ web_bind = "0.0.0.0:9877"
 EOF
 fi
 
-# Refresh yt-dlp on start so the (optional) media-fetch feature keeps up with YouTube's frequent
-# format changes without rebuilding the image. Best-effort: on no network / download failure we keep
-# the version baked into the image at build time. Set STASH_YTDLP_AUTOUPDATE=0 to skip (e.g. offline).
-if [ "${STASH_YTDLP_AUTOUPDATE:-1}" != "0" ] && command -v wget >/dev/null 2>&1; then
-    echo "Refreshing yt-dlp (set STASH_YTDLP_AUTOUPDATE=0 to skip)..."
-    if wget -qO /tmp/yt-dlp.new https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp; then
-        chmod a+rx /tmp/yt-dlp.new
-        if /tmp/yt-dlp.new --version >/dev/null 2>&1; then
-            mv /tmp/yt-dlp.new /usr/local/bin/yt-dlp
-            echo "yt-dlp is now $(/usr/local/bin/yt-dlp --version)"
-        else
-            rm -f /tmp/yt-dlp.new
-            echo "Downloaded yt-dlp did not run; keeping the version bundled in the image."
-        fi
-    else
-        echo "Could not reach GitHub; keeping the yt-dlp bundled in the image."
-    fi
-fi
+# yt-dlp is installed and kept current by the server itself, in /data/bin (on the volume, so it
+# survives restarts). The copy baked into the image is only a fallback for an offline first start.
+# STASH_YTDLP_AUTOUPDATE=0 / STASH_YTDLP_UPDATE_HOURS are read by the server.
 
 # Write/update the password hash (idempotent — safe to run on every start).
 if [ -n "$STASH_PASSWORD" ]; then

@@ -155,9 +155,8 @@ class StashSyncClient(private val ctx: Context) {
                 override suspend fun getByFileHash(hash: String) = repo.getByFileHash(hash)
                 override suspend fun insert(item: StashItem) = repo.insert(item)
                 override suspend fun updateSyncId(localId: Long, syncId: String) = repo.updateSyncId(localId, syncId)
-                override suspend fun applyRemoteEdit(
-                    syncId: String, title: String, content: String, isPinned: Boolean, updatedAt: Long
-                ) = repo.applyRemoteEdit(syncId, title, content, isPinned, updatedAt)
+                override suspend fun applyRemoteEdit(edit: com.stashapp.sync.core.RemoteEdit) =
+                    repo.applyRemoteEdit(edit)
                 override suspend fun hasDeleteTombstone(syncId: String) = repo.hasDeleteTombstone(syncId)
             },
             sendDelete = { id -> ws?.send(ClientMsg.deleteItem(id)) },
@@ -179,6 +178,10 @@ class StashSyncClient(private val ctx: Context) {
 
     /** Number of uploads/downloads currently in flight. Safe to read from any thread. */
     val activeTransfers: Int get() = activeTransferCount.get()
+
+    /** True while the server is fetching media for at least one link (server-side yt-dlp). Keeps the
+     *  foreground SyncWorker alive so a backgrounded fetch stays connected, like a file transfer. */
+    val hasActiveMediaFetch: Boolean get() = serverFetchingIds.isNotEmpty()
 
     private val downloadsDir: File by lazy {
         ctx.filesDir.resolve("stash_downloads").also { it.mkdirs() }
@@ -240,17 +243,52 @@ class StashSyncClient(private val ctx: Context) {
 
     private fun makeListener() = object : WebSocketListener() {
         private var authenticated = false
+        /** Server signature we expect in auth_ok (SCRAM login), null for a legacy login. */
+        @Volatile private var expectedSig: String? = null
 
         override fun onMessage(webSocket: WebSocket, text: String) {
             when (val msg = ServerMsg.parse(text)) {
-                is ServerMsg.Challenge -> {
-                    webSocket.send(ClientMsg.auth(SyncSettings.getPasswordHash(ctx), knownSyncIds))
+                is ServerMsg.Challenge -> scope.launch {
+                    // Off the socket thread: the first SCRAM login runs PBKDF2 (then it's cached).
+                    val reply = Scram.reply(
+                        secretHex = SyncSettings.getPasswordHash(ctx),
+                        serverNonce = msg.nonce,
+                        params = msg.scram,
+                        knownIds = knownSyncIds,
+                        scramRequired = SyncSettings.isScramRequired(ctx),
+                        cachedSalted = { SyncSettings.getScramSalted(ctx, it) },
+                        storeSalted = { p, k -> SyncSettings.setScramSalted(ctx, p, k) },
+                    )
+                    if (reply == null) {
+                        val why = if (msg.scram == null)
+                            "server no longer offers secure login (downgrade refused). If the server was " +
+                                "reinstalled, re-enter the password in Sync settings."
+                        else "server asked for unsafe login parameters (${msg.scram.iterations} iterations)"
+                        Log.w(TAG, "Auth refused: $why")
+                        TransferLog.log("auth refused: $why")
+                        webSocket.close(1000, "auth refused")
+                        _state.postValue(SyncState.DISCONNECTED)
+                        return@launch
+                    }
+                    expectedSig = reply.expectedServerSignature
+                    webSocket.send(reply.json)
                 }
                 is ServerMsg.AuthOk -> {
+                    val sig = expectedSig
+                    if (sig != null) {
+                        if (!Scram.signatureMatches(sig, msg.serverSignature)) {
+                            Log.w(TAG, "Server failed to prove it knows the password — disconnecting")
+                            TransferLog.log("auth: bad server signature — not the real server?")
+                            webSocket.close(1000, "bad server signature")
+                            _state.postValue(SyncState.DISCONNECTED)
+                            return
+                        }
+                        SyncSettings.setScramRequired(ctx)
+                    }
                     authenticated = true
                     connected = true
                     _state.postValue(SyncState.CONNECTED)
-                    TransferLog.log("connected + authenticated")
+                    TransferLog.log("connected + authenticated (${if (sig != null) "scram" else "legacy"})")
                     scope.launch {
                         // Flush durable offline ops first so deletes land before the initial
                         // sync_meta round-trip could otherwise resurrect a deleted item.
@@ -478,9 +516,15 @@ class StashSyncClient(private val ctx: Context) {
         // Server confirmed the deletion — the tombstone has done its job, drop it.
         repo.clearTombstone(syncId)
         val item = repo.getBySyncId(syncId) ?: return
+        // Remove ALL local artifacts, matching the local-delete UI paths. Previously only a
+        // non-link/text item's blob (content = path) was deleted, so a link's pulled media
+        // (mediaLocalPath) and any thumbnail leaked when the delete arrived over sync (e.g. deleted
+        // from the web UI / another device) rather than locally.
         if (item.fileLocal && item.type !in listOf("link", "text") && item.content.isNotBlank()) {
             runCatching { File(item.content).delete() }
         }
+        if (item.mediaLocalPath.isNotBlank()) runCatching { File(item.mediaLocalPath).delete() }
+        if (item.thumbnailPath.isNotBlank()) runCatching { File(item.thumbnailPath).delete() }
         repo.deleteBySyncId(syncId)
     }
 
@@ -823,6 +867,11 @@ class StashSyncClient(private val ctx: Context) {
         if (ws?.send(ClientMsg.fetchMedia(syncId, url, height, audioOnly, formatId)) == true) {
             serverFetchingIds.add(syncId)
             postFetching()
+            // Keep the connection alive across backgrounding for the whole server-side fetch, the same
+            // way a file download does — otherwise the socket drops when backgrounded and the client
+            // stops seeing progress/completion until it happens to reconnect. The foreground SyncWorker
+            // stays up while hasActiveMediaFetch is true (see SyncWorker's drain check).
+            SyncWorker.enqueue(ctx)
         } else {
             toastOnMain("Not connected to sync server")
         }

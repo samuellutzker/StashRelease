@@ -44,4 +44,28 @@ class MediaLinksTest {
         org.junit.Assert.assertTrue(MediaLinks.isEmbeddableVideo("https://youtu.be/$id"))
         org.junit.Assert.assertFalse(MediaLinks.isEmbeddableVideo("https://example.com"))
     }
+
+    @Test fun isEmbeddableCoversShortlistHostsAndSubdomains() {
+        val supported = listOf(
+            "https://vimeo.com/123456789",
+            "https://www.dailymotion.com/video/x8abc",
+            "https://dai.ly/x8abc",
+            "https://streamable.com/abcde",
+            "https://twitter.com/u/status/1",
+            "https://x.com/u/status/1",
+            "https://www.reddit.com/r/videos/comments/x/y/",
+            "https://v.redd.it/abcdef",
+            "https://www.tiktok.com/@u/video/123",
+            "https://clips.twitch.tv/AbcDef",
+            "https://soundcloud.com/artist/track",
+            "https://artist.bandcamp.com/track/song",
+        )
+        for (u in supported) org.junit.Assert.assertTrue("should be supported: $u", MediaLinks.isEmbeddableVideo(u))
+    }
+
+    @Test fun isEmbeddableRejectsNonStreamLinks() {
+        for (u in listOf("https://news.example.com/article", "https://github.com/a/b", "not a url")) {
+            org.junit.Assert.assertFalse("should be rejected: $u", MediaLinks.isEmbeddableVideo(u))
+        }
+    }
 }

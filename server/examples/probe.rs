@@ -152,7 +152,7 @@ async fn main() {
             tokio::time::sleep(Duration::from_secs(2)).await;
 
             const CHUNK: usize = 262_144;
-            let total = ((data.len() + CHUNK - 1) / CHUNK).max(1);
+            let total = data.len().div_ceil(CHUNK).max(1);
             tx.send(Message::Text(
                 serde_json::json!({"type":"query_upload_state","id":id,"total":total})
                     .to_string()

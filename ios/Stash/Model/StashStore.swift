@@ -13,11 +13,22 @@ final class StashStore: ObservableObject {
     /// The argument is the server's duplicate syncId that should be deleted from the server.
     var onDuplicateSyncId: ((String) -> Void)?
 
+    /// Called when the server sends an item this device deleted (and hasn't had confirmed yet).
+    /// The argument is the syncId whose delete should be re-sent instead of resurrecting it.
+    var onTombstonedEcho: ((String) -> Void)?
+
+    /// Durable delete tombstones (SYNC-2): syncId → deletion time (epoch ms). A delete made while
+    /// offline used to be lost and the item came back on the next sync. Each tombstone is re-sent
+    /// on every connect and blocks re-inserting the item until the server confirms the delete
+    /// (by replaying it as item_deleted) or it ages out.
+    private(set) var tombstones: [String: Int64] = [:]
+
     private let baseDir: URL
     let filesDir: URL
     let partsDir: URL
     private let linksDir: URL
     private let itemsFile: URL
+    private let tombstonesFile: URL
 
     init() {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -26,6 +37,7 @@ final class StashStore: ObservableObject {
         partsDir = baseDir.appendingPathComponent("parts", isDirectory: true)
         linksDir = baseDir.appendingPathComponent("links", isDirectory: true)
         itemsFile = baseDir.appendingPathComponent("items.json")
+        tombstonesFile = baseDir.appendingPathComponent("tombstones.json")
         for dir in [baseDir, filesDir, partsDir, linksDir] {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }
@@ -95,19 +107,43 @@ final class StashStore: ObservableObject {
     /// file content for file items. Returns true if anything changed.
     @discardableResult
     func mergeRemote(_ remote: SyncItem) -> Bool {
+        // Deleted here but not yet confirmed by the server: re-assert the delete, never resurrect.
+        if isTombstoned(remote.id) {
+            onTombstonedEcho?(remote.id)
+            return false
+        }
         if let idx = items.firstIndex(where: { $0.id == remote.id }) {
             let local = items[idx]
-            guard remote.effectiveUpdatedAt > local.effectiveUpdatedAt else { return false }
+            guard remote.effectiveUpdatedAt > local.effectiveUpdatedAt else {
+                // Not a newer edit, but a file can become available on the server without one
+                // (PAR-2: iOS never learned that another device uploaded it).
+                if remote.hasFile && !local.hasFile {
+                    items[idx].hasFile = true
+                    persist()
+                    return true
+                }
+                return false
+            }
             var merged = local
             merged.title = remote.title
             merged.isPinned = remote.isPinned
             merged.updatedAt = remote.updatedAt
-            if local.isLinkOrText { merged.content = remote.content }
+            if local.isLinkOrText {
+                // A link must stay an http(s) URL (PAR-5; same check as on insert).
+                if local.type != "link" || remote.content.isHttpURL { merged.content = remote.content }
+            }
             if !remote.thumbnailB64.isEmpty { merged.thumbnailB64 = remote.thumbnailB64 }
+            // PAR-2: carry the server's mime/hash; file presence never regresses here (a pushed
+            // item is re-broadcast with has_file=false even when the server stores the file).
+            if !remote.mimeType.isEmpty { merged.mimeType = remote.mimeType }
+            if !remote.fileHash.isEmpty { merged.fileHash = remote.fileHash }
+            merged.hasFile = local.hasFile || remote.hasFile
             items[idx] = merged
             persist()
             return true
         } else {
+            // PAR-5: never insert a link that isn't an http(s) URL (Android has the same guard).
+            if remote.type == "link" && !remote.content.isHttpURL { return false }
             // Dedup by file hash (an item we already have under a different syncId). Keep our
             // existing id and signal the caller to delete the server's duplicate — previously we
             // adopted the incoming id, but that caused reappearance after deletion (deleting id B
@@ -128,6 +164,30 @@ final class StashStore: ObservableObject {
 
     func deleteRemote(syncId: String) {
         deleteLocal(syncId: syncId)
+        // The server reporting a delete also confirms ours, if we had one pending.
+        clearTombstone(syncId)
+    }
+
+    // MARK: - Delete tombstones
+
+    func recordDeleteTombstone(_ syncId: String, at nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {
+        guard !syncId.isEmpty else { return }
+        tombstones[syncId] = nowMs
+        persistTombstones()
+    }
+
+    func clearTombstone(_ syncId: String) {
+        guard tombstones.removeValue(forKey: syncId) != nil else { return }
+        persistTombstones()
+    }
+
+    func isTombstoned(_ syncId: String) -> Bool { tombstones[syncId] != nil }
+
+    /// Drop tombstones older than `maxAgeMs` (the server keeps its own for a year).
+    func pruneTombstones(maxAgeMs: Int64, nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {
+        let before = tombstones.count
+        tombstones = tombstones.filter { nowMs - $0.value < maxAgeMs }
+        if tombstones.count != before { persistTombstones() }
     }
 
     func setHasFileFlag(syncId: String, hasFile: Bool) {
@@ -139,13 +199,30 @@ final class StashStore: ObservableObject {
     // MARK: - Persistence
 
     private func load() {
+        if let data = try? Data(contentsOf: tombstonesFile),
+           let decoded = try? JSONDecoder().decode([String: Int64].self, from: data) {
+            tombstones = decoded
+        }
         guard let data = try? Data(contentsOf: itemsFile),
               let decoded = try? JSONDecoder().decode([SyncItem].self, from: data) else { return }
         items = decoded
     }
 
+    private func persistTombstones() {
+        guard let data = try? JSONEncoder().encode(tombstones) else { return }
+        try? data.write(to: tombstonesFile, options: .atomic)
+    }
+
     private func persist() {
         guard let data = try? JSONEncoder().encode(items) else { return }
         try? data.write(to: itemsFile, options: .atomic)
+    }
+}
+
+extension String {
+    /// True for an http:// or https:// URL string (case-insensitive scheme).
+    var isHttpURL: Bool {
+        let l = lowercased()
+        return l.hasPrefix("http://") || l.hasPrefix("https://")
     }
 }

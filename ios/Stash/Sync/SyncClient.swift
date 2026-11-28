@@ -2,7 +2,7 @@ import Foundation
 import Combine
 
 /// WebSocket sync client for iOS, mirroring the Android `StashSyncClient` against the same
-/// Rust server protocol: challenge/response auth (SHA-256 hash over Argon2id), sync_meta
+/// Rust server protocol: SCRAM challenge/response auth (legacy SHA-256 hash for old servers), sync_meta
 /// reconciliation, push_item, and chunked file transfer with resume + SHA-256 integrity verification.
 ///
 /// Concurrency: the class is `@MainActor`. The receive loop and each upload run as separate
@@ -31,6 +31,8 @@ final class SyncClient: ObservableObject {
     private var receiveLoop: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var authenticated = false
+    /// Server signature expected in auth_ok (SCRAM login); nil for a legacy login.
+    private var expectedServerSignature: String?
 
     private var uploadStateWaiters: [String: (cont: CheckedContinuation<Int, Never>, timeoutTask: Task<Void, Never>)] = [:]
     private var activeDownloads: Set<String> = []
@@ -56,7 +58,16 @@ final class SyncClient: ObservableObject {
                 Task { [weak self] in await self?.send(.deleteItem(id: duplicateId), on: t) }
             }
         }
+        // The server still has an item we deleted offline: send the delete again (SYNC-2).
+        store.onTombstonedEcho = { [weak self] id in
+            self?.task.map { t in
+                Task { [weak self] in await self?.send(.deleteItem(id: id), on: t) }
+            }
+        }
     }
+
+    /// Local delete tombstones are kept this long at most; normally the server confirms sooner.
+    private let tombstoneMaxAgeMs: Int64 = 30 * 24 * 60 * 60 * 1000
 
     // MARK: - Lifecycle
 
@@ -96,7 +107,9 @@ final class SyncClient: ObservableObject {
         reconnectTask?.cancel()
         reconnectTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 5_000_000_000)
-            guard let self, !Task.isCancelled, SyncSettings.isConfigured else { return }
+            // PAR-4: respect the user switching sync off, like start() does.
+            guard let self, !Task.isCancelled, SyncSettings.isConfigured, SyncSettings.syncEnabled
+            else { return }
             self.connect()
         }
     }
@@ -131,11 +144,38 @@ final class SyncClient: ObservableObject {
 
     private func handle(text: String, t: URLSessionWebSocketTask) async {
         switch ServerMessage.parse(text) {
-        case .challenge:
+        case .challenge(let nonce, let scram):
             let knownIds = store.items.map { $0.id }.filter { !$0.isEmpty }
-            await send(.auth(hash: SyncSettings.passwordHash, knownIds: knownIds), on: t)
+            let secret = SyncSettings.passwordHash
+            let required = SyncSettings.scramRequired
+            // Off the main actor: the first SCRAM login runs PBKDF2 (then it's cached).
+            let reply = await Task.detached(priority: .userInitiated) {
+                Scram.reply(secretHex: secret, serverNonce: nonce, params: scram, knownIds: knownIds,
+                            scramRequired: required,
+                            cachedSalted: { SyncSettings.scramSalted(for: $0) },
+                            storeSalted: { p, k in SyncSettings.setScramSalted(k, for: p) })
+            }.value
+            guard let reply else {
+                // Downgrade after SCRAM was seen, or unsafe parameters: don't hand over the secret.
+                print("[sync] auth refused: server no longer offers secure login or sent unsafe parameters")
+                isConnected = false
+                t.cancel(with: .goingAway, reason: nil)
+                return
+            }
+            expectedServerSignature = reply.expectedServerSignature
+            await send(reply.message, on: t)
 
-        case .authOk:
+        case .authOk(let serverSignature):
+            if let expected = expectedServerSignature {
+                guard Scram.signatureMatches(expected, serverSignature) else {
+                    // Only a server holding our verifier can produce this signature.
+                    print("[sync] server failed to prove it knows the password — disconnecting")
+                    isConnected = false
+                    t.cancel(with: .goingAway, reason: nil)
+                    return
+                }
+                SyncSettings.scramRequired = true
+            }
             authenticated = true
             isConnected = true
             await performInitialSync(t)
@@ -148,7 +188,11 @@ final class SyncClient: ObservableObject {
 
         case .itemAdded(let item):
             store.mergeRemote(item)
-            if item.hasFile && !store.hasLocalFile(item) && SyncSettings.autoDownload {
+            // PAR-1: links/text have no file of their own — a link's server-fetched media is pulled
+            // on demand, never auto-downloaded (hasLocalFile is always false for them, so without
+            // this guard every such link downloaded its whole video).
+            if !item.isLinkOrText, item.hasFile, !store.hasLocalFile(item), !store.isTombstoned(item.id),
+               SyncSettings.autoDownload {
                 requestFile(item.id)
             }
 
@@ -188,6 +232,11 @@ final class SyncClient: ObservableObject {
     }
 
     private func performInitialSync(_ t: URLSessionWebSocketTask) async {
+        // Re-send deletes made while offline (SYNC-2) before advertising our items.
+        store.pruneTombstones(maxAgeMs: tombstoneMaxAgeMs)
+        for id in store.tombstones.keys {
+            await send(.deleteItem(id: id), on: t)
+        }
         // Always advertise has_file=false: the server is the source of truth for file presence.
         let metas = store.items.map { item -> SyncItem in
             var m = item
@@ -244,7 +293,10 @@ final class SyncClient: ObservableObject {
     }
 
     func deleteItem(syncId: String) {
+        // Durable first: if we're offline (or the send fails) the delete is re-sent on reconnect.
+        store.recordDeleteTombstone(syncId)
         store.deleteLocal(syncId: syncId)
+        activeDownloads.remove(syncId)
         guard let t = task else { return }
         Task { [weak self] in await self?.send(.deleteItem(id: syncId), on: t) }
     }

@@ -104,6 +104,17 @@
                     android:textColor="@color/colorTextSecondary"
                     android:textSize="11sp" />
 
+                <!-- Media-attached badge (link items only): ▶ = video, ♪ = audio the server
+                     fetched / was pulled to this device. Discrete, same weight as the cloud badge. -->
+                <TextView
+                    android:id="@+id/tvMediaBadge"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:textSize="12sp"
+                    android:textColor="@color/colorTextSecondary"
+                    android:paddingEnd="4dp"
+                    android:visibility="gone" />
+
                 <TextView
                     android:id="@+id/tvCloudBadge"
                     android:layout_width="wrap_content"

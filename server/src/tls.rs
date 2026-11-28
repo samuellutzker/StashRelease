@@ -110,6 +110,98 @@ pub fn fingerprint_of(cert: &CertificateDer<'_>) -> String {
         .join(":")
 }
 
+// ── Web UI certificate with hot reload ──────────────────────────────────────────
+// For the web app the browser must trust the certificate (a self-signed one can't be installed as
+// a PWA), so it's a CA-issued cert — Let's Encrypt or `tailscale cert` — which is renewed every
+// ~60–90 days. The resolver re-reads the files when they change, so a renewal takes effect without
+// restarting the server.
+
+use std::sync::{Mutex, RwLock};
+use std::time::SystemTime;
+use tokio_rustls::rustls::server::{ClientHello, ResolvesServerCert};
+use tokio_rustls::rustls::sign::CertifiedKey;
+
+#[derive(Debug)]
+pub struct ReloadingCert {
+    cert_path: String,
+    key_path: String,
+    current: RwLock<Arc<CertifiedKey>>,
+    /// Modification times of (cert, key) when last loaded.
+    loaded_mtimes: Mutex<(Option<SystemTime>, Option<SystemTime>)>,
+}
+
+fn mtime(path: &str) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+fn certified_key(cert_path: &str, key_path: &str) -> anyhow::Result<CertifiedKey> {
+    let certs = load_certs(cert_path)?;
+    let key = load_key(key_path)?;
+    let signing_key = aws_lc_rs::default_provider()
+        .key_provider
+        .load_private_key(key)
+        .map_err(|e| anyhow!("unsupported private key in {key_path}: {e}"))?;
+    Ok(CertifiedKey::new(certs, signing_key))
+}
+
+impl ReloadingCert {
+    pub fn load(cert_path: &str, key_path: &str) -> anyhow::Result<Arc<Self>> {
+        let mtimes = (mtime(cert_path), mtime(key_path));
+        let ck = certified_key(cert_path, key_path)?;
+        Ok(Arc::new(ReloadingCert {
+            cert_path: cert_path.to_string(),
+            key_path: key_path.to_string(),
+            current: RwLock::new(Arc::new(ck)),
+            loaded_mtimes: Mutex::new(mtimes),
+        }))
+    }
+
+    /// Re-read the files if either changed since the last load. Ok(true) = swapped in a new cert.
+    /// A half-written renewal (unparsable, or a key that doesn't match) keeps the old cert and is
+    /// retried on the next call.
+    pub fn reload_if_changed(&self) -> anyhow::Result<bool> {
+        let now = (mtime(&self.cert_path), mtime(&self.key_path));
+        let mut last = self.loaded_mtimes.lock().unwrap_or_else(|e| e.into_inner());
+        if *last == now {
+            return Ok(false);
+        }
+        let ck = certified_key(&self.cert_path, &self.key_path)?;
+        ck.keys_match()
+            .map_err(|e| anyhow!("certificate and key don't match: {e}"))?;
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(ck);
+        *last = now;
+        Ok(true)
+    }
+
+    /// Fingerprint of the certificate currently served.
+    pub fn fingerprint(&self) -> String {
+        let ck = self
+            .current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        ck.cert.first().map(fingerprint_of).unwrap_or_default()
+    }
+
+    pub fn acceptor(self: &Arc<Self>) -> TlsAcceptor {
+        let config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::clone(self) as Arc<dyn ResolvesServerCert>);
+        TlsAcceptor::from(Arc::new(config))
+    }
+}
+
+impl ResolvesServerCert for ReloadingCert {
+    fn resolve(&self, _hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(
+            self.current
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        )
+    }
+}
+
 // ── Mirror client TLS (connecting to a peer over wss://) ────────────────────────
 
 use tokio_rustls::rustls::client::danger::{
@@ -210,6 +302,50 @@ pub fn mirror_connector(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_cert_reloads_when_files_change() {
+        let dir = std::env::temp_dir().join(format!("stash-webcert-{}", uuid::Uuid::new_v4()));
+        let (c, k) = (
+            dir.join("c.pem").to_string_lossy().to_string(),
+            dir.join("k.pem").to_string_lossy().to_string(),
+        );
+        generate_self_signed(&c, &k).unwrap();
+        let rc = ReloadingCert::load(&c, &k).unwrap();
+        let first = rc.fingerprint();
+        assert!(
+            !rc.reload_if_changed().unwrap(),
+            "unchanged files → no reload"
+        );
+
+        // A renewal: new cert + key written over the old files (mtime moves on).
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        generate_self_signed(&c, &k).unwrap();
+        let bump = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        for p in [&c, &k] {
+            std::fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(bump)
+                .unwrap();
+        }
+        assert!(rc.reload_if_changed().unwrap());
+        assert_ne!(rc.fingerprint(), first, "new cert must be served");
+
+        // A broken renewal keeps the current cert.
+        let served = rc.fingerprint();
+        std::fs::write(&c, "garbage").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&c)
+            .unwrap()
+            .set_modified(bump + std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(rc.reload_if_changed().is_err());
+        assert_eq!(rc.fingerprint(), served);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use tokio_rustls::rustls::pki_types::{ServerName, UnixTime};
 
     /// Generate a throwaway self-signed cert in a temp dir and return its leaf DER.

@@ -82,6 +82,7 @@ async fn run_loop(
     use std::sync::atomic::Ordering;
     let scheme = if tls { "wss" } else { "ws" };
     let mut attempt = 0u32;
+    let mut auth_cache = MirrorAuthCache::default();
     loop {
         attempt += 1;
         let url = format!("{scheme}://{}", host);
@@ -112,6 +113,7 @@ async fn run_loop(
                 run_session(
                     ws,
                     &password_hash,
+                    &mut auth_cache,
                     Arc::clone(&db),
                     Arc::clone(&registry),
                     rx,
@@ -136,9 +138,79 @@ async fn run_loop(
 type WsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+/// SCRAM state kept across reconnects to one peer.
+#[derive(Default)]
+struct MirrorAuthCache {
+    /// (salt, iterations, SaltedPassword) — PBKDF2 is slow by design, so derive it once.
+    salted: Option<(String, u32, [u8; 32])>,
+    /// Set after the peer has proven itself via SCRAM once; from then on a challenge without SCRAM
+    /// (a downgrade, e.g. an impostor fishing for the replayable hash) is refused.
+    scram_seen: bool,
+}
+
+/// Build the mirror's `Auth` reply to `challenge`, or None if it must not answer (downgrade or
+/// unacceptable parameters). Also returns the server signature to expect in `AuthOk` (SCRAM only).
+fn mirror_auth_reply(
+    password_hash: &str,
+    nonce: &str,
+    scram: Option<&crate::auth::ScramParams>,
+    cache: &mut MirrorAuthCache,
+) -> Option<(ClientMsg, Option<String>)> {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    let Some(p) = scram else {
+        if cache.scram_seen {
+            error!("[mirror] peer offered only legacy auth after previously supporting SCRAM — refusing (possible impostor)");
+            return None;
+        }
+        warn!(
+            "[mirror] peer doesn't support SCRAM yet; using legacy auth (update the peer server)"
+        );
+        return Some((
+            ClientMsg::Auth {
+                hash: password_hash.to_string(),
+                client_nonce: None,
+                proof: None,
+                known_ids: vec![],
+            },
+            None,
+        ));
+    };
+    if !(crate::auth::SCRAM_MIN_ITERATIONS..=crate::auth::SCRAM_MAX_ITERATIONS)
+        .contains(&p.iterations)
+    {
+        error!(
+            "[mirror] peer requested {} SCRAM iterations — refusing",
+            p.iterations
+        );
+        return None;
+    }
+    let salt = B64.decode(&p.salt).ok()?;
+    let salted = match &cache.salted {
+        Some((s, i, k)) if *s == p.salt && *i == p.iterations => *k,
+        _ => {
+            let k = crate::auth::salted_password(password_hash, &salt, p.iterations);
+            cache.salted = Some((p.salt.clone(), p.iterations, k));
+            k
+        }
+    };
+    let client_nonce = crate::auth::new_nonce();
+    let msg = crate::auth::auth_message(nonce, &client_nonce, &p.salt, p.iterations);
+    let (proof, server_sig) = crate::auth::client_proof(&salted, &msg);
+    Some((
+        ClientMsg::Auth {
+            hash: String::new(),
+            client_nonce: Some(client_nonce),
+            proof: Some(B64.encode(proof)),
+            known_ids: vec![],
+        },
+        Some(B64.encode(server_sig)),
+    ))
+}
+
 async fn run_session(
     ws: WsStream,
     password_hash: &str,
+    auth_cache: &mut MirrorAuthCache,
     db: Arc<Database>,
     registry: Arc<ClientRegistry>,
     mut mirror_rx: broadcast::Receiver<MirrorEvent>,
@@ -148,12 +220,12 @@ async fn run_session(
 
     // ── Auth ────────────────────────────────────────────────────────────────────
 
-    // 1. Receive challenge (nonce not used since auth sends SHA-256 directly).
-    let _challenge_ok = loop {
+    // 1. Receive the challenge.
+    let (nonce, scram) = loop {
         match ws_rx.next().await {
             Some(Ok(Message::Text(t))) => {
-                if let Ok(ServerMsg::Challenge { .. }) = serde_json::from_str(&t) {
-                    break true;
+                if let Ok(ServerMsg::Challenge { nonce, scram }) = serde_json::from_str(&t) {
+                    break (nonce, scram);
                 }
             }
             _ => {
@@ -163,11 +235,25 @@ async fn run_session(
         }
     };
 
-    // 2. Send auth — the mirror's password_hash field is already the SHA-256 hex of the peer's password.
-    let Ok(msg) = serde_json::to_string(&ClientMsg::Auth {
-        hash: password_hash.to_string(),
-        known_ids: vec![],
-    }) else {
+    // 2. Answer it — SCRAM when the peer offers it (the mirror's password_hash is the SHA-256 hex
+    // of the peer's password, i.e. the client secret), legacy otherwise.
+    // PBKDF2 is CPU-heavy on a cache miss; keep it off the async workers.
+    let (reply, expected_sig) = {
+        let pw = password_hash.to_string();
+        let mut cache = std::mem::take(auth_cache);
+        let (res, cache) = tokio::task::spawn_blocking(move || {
+            let r = mirror_auth_reply(&pw, &nonce, scram.as_ref(), &mut cache);
+            (r, cache)
+        })
+        .await
+        .unwrap_or((None, MirrorAuthCache::default()));
+        *auth_cache = cache;
+        match res {
+            Some(r) => r,
+            None => return,
+        }
+    };
+    let Ok(msg) = serde_json::to_string(&reply) else {
         error!("[mirror] serialize error sending auth");
         return;
     };
@@ -181,7 +267,15 @@ async fn run_session(
     loop {
         match ws_rx.next().await {
             Some(Ok(Message::Text(t))) => match serde_json::from_str::<ServerMsg>(&t) {
-                Ok(ServerMsg::AuthOk) => {
+                Ok(ServerMsg::AuthOk { server_signature }) => {
+                    if let Some(expected) = &expected_sig {
+                        // Only a peer holding our verifier can produce this.
+                        if server_signature.as_deref() != Some(expected.as_str()) {
+                            error!("[mirror] peer's SCRAM signature is wrong — not the real server? disconnecting");
+                            return;
+                        }
+                        auth_cache.scram_seen = true;
+                    }
                     auth_ok = true;
                 }
                 Ok(ServerMsg::AuthFail) => {
@@ -729,8 +823,11 @@ mod tests {
         let server_variants: Vec<ServerMsg> = vec![
             ServerMsg::Challenge {
                 nonce: "n".to_string(),
+                scram: None,
             },
-            ServerMsg::AuthOk,
+            ServerMsg::AuthOk {
+                server_signature: None,
+            },
             ServerMsg::AuthFail,
             ServerMsg::SyncMeta {
                 items: vec![dummy_item()],
@@ -773,6 +870,14 @@ mod tests {
         let client_variants: Vec<ClientMsg> = vec![
             ClientMsg::Auth {
                 hash: "a".repeat(64),
+                client_nonce: None,
+                proof: None,
+                known_ids: vec![],
+            },
+            ClientMsg::Auth {
+                hash: String::new(),
+                client_nonce: Some("cn".into()),
+                proof: Some("cHJvb2Y=".into()),
                 known_ids: vec![],
             },
             ClientMsg::SyncMeta {

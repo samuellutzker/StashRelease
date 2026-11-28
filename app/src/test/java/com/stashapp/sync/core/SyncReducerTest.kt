@@ -40,13 +40,9 @@ private class FakeStore : ItemStore {
         if (i >= 0) items[i] = items[i].copy(syncId = syncId)
     }
 
-    override suspend fun applyRemoteEdit(
-        syncId: String, title: String, content: String, isPinned: Boolean, updatedAt: Long
-    ) {
-        val i = items.indexOfFirst { it.syncId == syncId }
-        if (i >= 0) items[i] = items[i].copy(
-            title = title, content = content, isPinned = isPinned, updatedAt = updatedAt
-        )
+    override suspend fun applyRemoteEdit(edit: RemoteEdit) {
+        val i = items.indexOfFirst { it.syncId == edit.syncId }
+        if (i >= 0) items[i] = items[i].withRemoteEdit(edit)
     }
 
     override suspend fun hasDeleteTombstone(syncId: String) = syncId in tombstones
@@ -136,6 +132,35 @@ class SyncReducerTest {
         assertTrue(r is SyncReducer.Result.Updated)
         assertEquals("new", store.items.first().content)
         assertEquals(200, store.items.first().updatedAt)
+    }
+
+    @Test fun newerEditCarriesMimeHashAndServerFile() = runTest {
+        // PAR-2: a file that became available on the server, and the server's mime/hash, must
+        // reach an existing local row via the edit path.
+        val store = FakeStore()
+        store.seed(localItem("a", "link", "https://y.test/v", updatedAt = 100))
+        val w = wire("a", type = "link", content = "https://y.test/v", updatedAt = 200)
+            .copy(mimeType = "video/mp4", hasFile = true, fileHash = "h1")
+        reducer(store).apply(w)
+        val got = store.items.first()
+        assertEquals("video/mp4", got.mimeType)
+        assertEquals("h1", got.fileHash)
+        assertTrue(got.serverHasFile)
+    }
+
+    @Test fun remoteEditKeepsLocalValuesItCannotImprove() {
+        val base = localItem("a", "link", "https://y.test/v", updatedAt = 100)
+            .copy(mimeType = "audio/mp4", fileHash = "h0", mediaLocalPath = "/media/a.m4a", serverHasFile = true)
+        val e = RemoteEdit("a", "t2", "https://y.test/v", false, 200, mimeType = "text/plain", fileHash = "", serverHasFile = false)
+        val got = base.withRemoteEdit(e)
+        assertEquals("audio/mp4", got.mimeType)   // probed media mime beats a plain text/plain
+        assertEquals("h0", got.fileHash)          // blank hash doesn't wipe ours
+        assertFalse(got.serverHasFile)            // server is the source of truth
+        assertEquals("link", got.type)
+        // Without local media, the server's mime wins; a blank one is ignored.
+        val plain = base.copy(mediaLocalPath = "")
+        assertEquals("text/plain", plain.withRemoteEdit(e).mimeType)
+        assertEquals("audio/mp4", plain.withRemoteEdit(e.copy(mimeType = "")).mimeType)
     }
 
     @Test fun olderEditIgnored() = runTest {

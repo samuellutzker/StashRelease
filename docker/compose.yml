@@ -9,10 +9,13 @@ services:
     volumes:
       - stash-data:/data
     environment:
-      - STASH_PASSWORD=changeme   # ← set your password here
-      # The image bundles ffmpeg + yt-dlp so the "download stream links" feature works out of the box.
-      # yt-dlp is refreshed on each start to keep up with YouTube; set this to 0 to skip (e.g. offline):
+      - STASH_PASSWORD=changeme   # ← set your password here (at least 12 characters)
+      # The image bundles ffmpeg + Deno + yt-dlp so the "download stream links" feature works out of
+      # the box. The server keeps its own yt-dlp in the volume (/data/bin) and updates it on start
+      # and every 24h, to keep up with YouTube. Set this to 0 to skip that (e.g. offline):
       # - STASH_YTDLP_AUTOUPDATE=0
+      # ...or tune the update interval (hours; 0 disables):
+      # - STASH_YTDLP_UPDATE_HOURS=6
     restart: unless-stopped
 
 volumes:

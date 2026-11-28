@@ -37,10 +37,20 @@ class ProtocolTest {
         val m = ServerMsg.parse("""{"type":"challenge","nonce":"N"}""")
         assertTrue(m is ServerMsg.Challenge)
         assertEquals("N", (m as ServerMsg.Challenge).nonce)
+        assertEquals(null, m.scram)
+    }
+
+    @Test fun parsesScramChallengeAndSignedAuthOk() {
+        val m = ServerMsg.parse("""{"type":"challenge","nonce":"N","scram":{"salt":"c2FsdA==","iterations":600000}}""")
+        assertEquals(Scram.Params("c2FsdA==", 600000), (m as ServerMsg.Challenge).scram)
+        val ok = ServerMsg.parse("""{"type":"auth_ok","server_signature":"U0lH"}""")
+        assertEquals("U0lH", (ok as ServerMsg.AuthOk).serverSignature)
     }
 
     @Test fun parsesAuthResults() {
-        assertTrue(ServerMsg.parse("""{"type":"auth_ok"}""") is ServerMsg.AuthOk)
+        val ok = ServerMsg.parse("""{"type":"auth_ok"}""")
+        assertTrue(ok is ServerMsg.AuthOk)
+        assertEquals(null, (ok as ServerMsg.AuthOk).serverSignature)
         assertTrue(ServerMsg.parse("""{"type":"auth_fail"}""") is ServerMsg.AuthFail)
     }
 
@@ -93,5 +103,13 @@ class ProtocolTest {
     @Test fun clientAuthOmitsEmptyKnownIds() {
         assertFalse(JSONObject(ClientMsg.auth("resp", emptyList())).has("known_ids"))
         assertEquals(2, JSONObject(ClientMsg.auth("resp", listOf("a", "b"))).getJSONArray("known_ids").length())
+    }
+
+    @Test fun clientScramAuthCarriesNonceAndProofButNoHash() {
+        val o = JSONObject(ClientMsg.authScram("cn", "proof", listOf("a")))
+        assertEquals("auth", o.getString("type"))
+        assertEquals("cn", o.getString("client_nonce"))
+        assertEquals("proof", o.getString("proof"))
+        assertFalse(o.has("hash"))
     }
 }

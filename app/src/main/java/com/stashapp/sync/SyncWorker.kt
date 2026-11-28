@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
@@ -55,14 +56,26 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
 
         // Give initial sync a moment to enqueue uploads, then wait for all transfers to drain.
         delay(SETTLE_MS)
-        val drained = withTimeoutOrNull(WORK_TIMEOUT_MS) {
-            var idleMs = 0L
-            while (idleMs < IDLE_REQUIRED_MS) {
-                if (!client.isConnected) return@withTimeoutOrNull false
-                if (client.activeTransfers == 0) idleMs += POLL_MS else idleMs = 0
-                delay(POLL_MS)
+        // Idle vs. hard timeout, mirroring the server's media.rs split (FETCH_IDLE_TIMEOUT vs
+        // FETCH_HARD_TIMEOUT): as long as we're genuinely busy we keep the foreground service alive
+        // no matter how much wall-clock time has passed, so several large concurrent downloads
+        // sharing the phone's bandwidth aren't cut off mid-transfer (a flat 30-min cap here used to
+        // do exactly that, dropping the live socket while a download was still really running).
+        // HARD_TIMEOUT_MS is only a safety net so a wedged transfer can't hold the service forever.
+        val startMs = SystemClock.elapsedRealtime()
+        var idleMs = 0L
+        var drained = true
+        while (idleMs < IDLE_REQUIRED_MS) {
+            if (!client.isConnected) { drained = false; break }
+            // Stay alive while any file transfer OR any server-side media fetch is active.
+            val busy = client.activeTransfers > 0 || client.hasActiveMediaFetch
+            if (busy) idleMs = 0 else idleMs += POLL_MS
+            if (SystemClock.elapsedRealtime() - startMs >= HARD_TIMEOUT_MS) {
+                Log.d(TAG, "Sync hit hard timeout while still busy — will retry")
+                drained = false
+                break
             }
-            true
+            delay(POLL_MS)
         }
 
         return when (drained) {
@@ -103,7 +116,11 @@ class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
         private const val CONNECT_TIMEOUT_MS = 30_000L
         private const val SETTLE_MS = 2_000L
         private const val IDLE_REQUIRED_MS = 4_000L
-        private const val WORK_TIMEOUT_MS = 30 * 60_000L
+        // Absolute ceiling on one foreground-service session, a safety net only: the drain loop
+        // stays alive as long as it's busy, and only this cap cuts off a still-busy session so a
+        // wedged transfer can't pin the service forever. Generous (matches the server's 3 h hard
+        // cap) so a genuinely long multi-video download is never the reason it fires.
+        private const val HARD_TIMEOUT_MS = 3 * 60 * 60_000L
 
         /** Schedule a guaranteed sync. Coalesces with any already-pending run. */
         fun enqueue(ctx: Context) {

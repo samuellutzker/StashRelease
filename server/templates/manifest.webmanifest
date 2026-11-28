@@ -1,0 +1,29 @@
+{
+  "id": "/",
+  "name": "Stash",
+  "short_name": "Stash",
+  "description": "Your self-hosted stash of links, notes and files.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#F3F4F8",
+  "theme_color": "#1A237E",
+  "icons": [
+    { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "/icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "share_target": {
+    "action": "/share",
+    "method": "POST",
+    "enctype": "multipart/form-data",
+    "params": {
+      "title": "title",
+      "text": "text",
+      "url": "url",
+      "files": [
+        { "name": "files", "accept": ["*/*", "image/*", "video/*", "audio/*", "text/*", "application/pdf"] }
+      ]
+    }
+  }
+}

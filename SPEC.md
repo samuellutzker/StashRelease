@@ -141,7 +141,7 @@ Auto-reconnect: exponential backoff after failure.
 
 **Initial sync on connect:**
 1. Assign UUIDs to any items missing a `syncId`.
-2. Send `auth` (SHA-256 hex of password + list of known `syncId`s).
+2. Send `auth` (a SCRAM proof derived from the stored SHA-256 hex — see Auth Protocol — plus the list of known `syncId`s).
 3. Server sends `sync_meta` (server omits `thumbnail_b64` for items in `known_ids`).
 4. Client sends its own `sync_meta`.
 5. Client merges: deduplicates by file hash (keeps local syncId, deletes server duplicate);
@@ -182,8 +182,8 @@ Auto-reconnect: exponential backoff after failure.
 | WebSocket | tokio-tungstenite |
 | Web UI | Axum |
 | Database | SQLite via rusqlite (statically bundled) |
-| Auth | **Argon2id** (stores `Argon2id(SHA-256(password))`); client sends `SHA-256(password)` |
-| Rate limiting | 5 failures / 60 s per IP (shared between WS auth and web login) |
+| Auth | SCRAM-SHA-256-style challenge–response (no replayable secret on the wire, mutual auth); also stores `Argon2id(SHA-256(password))` for web login and legacy clients |
+| Rate limiting | 5 free failures per address, then lockouts that double (1 min → 1 h), IPv6 counted per /64, and a global limit that admits only previously signed-in devices during a distributed attack (shared between WS auth and web login; see `ratelimit.rs`). Argon2 checks run at most 2 at a time, off the async runtime |
 | TLS | tokio-rustls; self-signed cert via rcgen |
 | Serialization | serde_json |
 | Config | TOML file + CLI overrides |
@@ -211,26 +211,33 @@ stash-server [--config stash-server.toml] [--bind 0.0.0.0:9876] [--data-dir ./da
 stash-server set-password --password <plaintext>
 ```
 
-`set-password` writes `Argon2id(SHA-256(password))` to the config file.
+`set-password` writes `Argon2id(SHA-256(password))` (`password_hash`) and the SCRAM verifier (`password_scram`) to the config file. It leaves both untouched when the password is unchanged.
 
 ### Auth Protocol
 
-1. Server sends: `{"type":"challenge","nonce":"<uuid>"}` *(nonce included for forward compatibility)*
-2. Client replies: `{"type":"auth","hash":"<SHA-256(password) hex>","known_ids":[...]}`
-3. Server verifies `Argon2id(hash)` against stored hash; responds `auth_ok` or `auth_fail`.
-   Timeout: 5 seconds. Rate limited: 5 failures / 60 s per IP.
+Modelled on SCRAM-SHA-256 (RFC 5802/7677); implementation and full derivation in `server/src/auth.rs`.
+`P` is the lowercase hex `SHA-256(password)` (what clients store), as ASCII bytes.
 
-Password is stored as an Argon2id PHC string. The SHA-256 of the plaintext is what's transmitted
-(so the plaintext never crosses the wire); the server verifies against its stored Argon2id hash.
+1. Server sends `{"type":"challenge","nonce":"<uuid>","scram":{"salt":"<b64>","iterations":600000}}`.
+   `scram` is omitted while the server has no verifier yet.
+2. Client derives `SaltedPassword = PBKDF2-HMAC-SHA256(P, salt, iterations)` (cached per salt), picks a
+   `client_nonce` and replies `{"type":"auth","client_nonce":"…","proof":"<b64 ClientProof>","known_ids":[…]}`.
+   `AuthMessage = "stash-scram-sha256-v1,<nonce>,<client_nonce>,<salt>,<iterations>"`.
+3. Server checks the proof against its stored `StoredKey` and answers
+   `{"type":"auth_ok","server_signature":"<b64>"}` or `auth_fail`.
+4. Client checks `server_signature` (only a server holding the verifier can produce it) and from then
+   on refuses legacy login with that server (downgrade protection). Clients also refuse iteration
+   counts outside 100k–10M.
 
-### Message Protocol (JSON over WebSocket)
+Legacy: older clients send `{"type":"auth","hash":"<SHA-256 hex>"}` (replayable). Accepted while
+`allow_legacy_auth` is true (default) or no verifier exists; the first such login creates the
+verifier. Set `allow_legacy_auth = false` once every device runs an updated app.
 
-**Server → Client:**
 
 | Type | Fields | Description |
 |---|---|---|
-| `challenge` | `nonce` | Auth challenge |
-| `auth_ok` | — | Authenticated |
+| `challenge` | `nonce`, `scram`? (`salt`, `iterations`) | Auth challenge |
+| `auth_ok` | `server_signature`? | Authenticated (signature present for a SCRAM login) |
 | `auth_fail` | — | Wrong password / rate limited |
 | `sync_meta` | `items: Item[]` | Full item list on connect |
 | `item_added` | `item: Item` | Broadcast to other clients |
@@ -246,7 +253,7 @@ Password is stored as an Argon2id PHC string. The SHA-256 of the plaintext is wh
 
 | Type | Fields | Description |
 |---|---|---|
-| `auth` | `hash`, `known_ids` | SHA-256(password) hex + already-known syncIds |
+| `auth` | `client_nonce` + `proof` (SCRAM) or `hash` (legacy), `known_ids` | Login + already-known syncIds |
 | `sync_meta` | `items: Item[]` | Send local items on connect |
 | `push_item` | `item: Item` | Add or update item |
 | `delete_item` | `id` | Delete item + write tombstone |
@@ -292,7 +299,7 @@ Every delete goes through `db.delete_item(id)` — the single tombstone write po
 - Deletes the row from `items`.
 - `db.upsert_item()` checks tombstones before inserting — blocks resurrection if `deleted_at >= item.updated_at`.
 - On every client connect, `session.rs` replays all tombstones as `ItemDeleted` messages **before** receiving the client's `sync_meta`. This means a deleted item can never be resurrected by a reconnecting offline client.
-- Background GC: `db.prune_tombstones(30 days)` runs at startup then every 24 h.
+- Background GC: `db.prune_tombstones(tombstone_retention_days, default 365)` runs at startup then every 24 h. The retention must exceed the longest time a device stays offline, or that device can resurrect items deleted meanwhile.
 
 ### Server Session Handling
 
@@ -304,6 +311,9 @@ Every delete goes through `db.delete_item(id)` — the single tombstone write po
 - Broadcast: item add/delete/file events sent to all OTHER connected clients via `ClientRegistry`.
 
 ### Web UI
+- Files: `GET /api/file/:id` answers single byte ranges (`Range: bytes=…` → 206 / 416, `Accept-Ranges: bytes`), so the web app's image viewer and audio/video players can stream and seek. Uploads may carry a `thumbnail_b64` field before `file` (a ≤64 KB base64 JPEG the browser made: 160×160, centre-cropped); without one, image/video items get a thumbnail from ffmpeg (EXIF rotation applied), and a startup pass fills in missing ones (see `thumb.rs`).
+- Hardening: every response carries `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer` and a Content-Security-Policy (same-origin only, no framing; stored files get `sandbox`); `Strict-Transport-Security` only with a CA-issued `--web-cert`. State-changing requests whose `Origin` (or `Sec-Fetch-Site`) shows another site — including another port on the same host — get 403; `/share` and Bearer-token calls are exempt. Session cookies are HMAC-signed with the password hash and a `session_epoch`: `POST /api/logout-all` bumps the epoch (all other browsers signed out, this one gets a fresh cookie), `POST /logout` clears this browser's cookie. Changing the password needs the current one.
+- Served over HTTPS with the `[tls]` certificate whenever TLS is enabled (`web_tls = false` opts out, e.g. behind a TLS-terminating proxy); the session cookie is then `Secure`. Without TLS on a non-loopback `web_bind` the server logs a warning: the login password would cross the network in the clear.
 
 Served by Axum on a separate port (default `127.0.0.1:9877`, or `0.0.0.0:9877` in Docker).
 
@@ -313,6 +323,27 @@ Served by Axum on a separate port (default `127.0.0.1:9877`, or `0.0.0.0:9877` i
 - One-click server restart (applies startup-time settings).
 - Displays TLS fingerprint and mirror connection status.
 - Login protected by the same password (SHA-256 + Argon2id verify); session cookie signed with HMAC-SHA256 (7-day TTL, `SameSite=Lax`).
+
+
+#### Web app (PWA) API — see `server/src/webapp.rs`, `PWA_PLAN.md`
+All cookie-authenticated unless noted. JSON bodies; errors are `{"ok":false,"error":…}`.
+
+| Method & path | Purpose |
+|---|---|
+| `POST /api/items` | Create a note/link `{id?, content, title?, type?, created_at?}`; a bare http(s) URL becomes a link. A client `id` makes retries idempotent (`existed: true`). |
+| `PATCH /api/items/:id` | Edit `{title?, content?, is_pinned?, updated_at?}`; last-writer-wins on `updated_at` (`applied: false` when stale). |
+| `POST /api/upload` | Multipart file upload; optional `id` (before the file) and `title` fields. |
+| `POST /share` | Manifest share target (multipart `title`, `text`, `url`, `files`). Redirects to `/?share=ok&n=N` (or `share=login` / `share=error`). Normally intercepted by the service worker, which queues the share and redirects to `/?share=queued`. |
+| `POST /api/share` | Same as `/share` for scripts/the iOS Shortcut; cookie **or** `Authorization: Bearer <share token>`. JSON `{ok, items:[{id,type}]}`. |
+| `GET/POST/DELETE /api/share-token` | Whether a token exists / create-or-replace (returns the token once; only its SHA-256 is stored as `share_token_hash`) / revoke. |
+| `POST /api/items/:id/fetch-media` | Server-side yt-dlp fetch for a link `{height?, audio_only?}` → 202. |
+| `GET /api/media/status` | `{fetching:[ids], errors:{id:msg}, supported}`. |
+| `GET /manifest.webmanifest`, `/sw.js`, `/icons/*` | PWA assets (public). |
+
+The service worker caches the app shell; the page caches the item list and keeps an IndexedDB
+outbox of create/upload/patch/delete operations (client-generated ids, edit timestamps) that it
+sends when online. `web_cert_path`/`web_key_path` give the web UI a CA-issued certificate (re-read
+when it changes); session cookies last 30 days.
 
 ### TLS
 
@@ -336,7 +367,8 @@ fingerprint = "AA:BB:..."  # optional — pin peer's cert
 ```
 
 `password_hash` is the SHA-256 hex of the peer's password (same value that the Android/iOS client
-stores; the mirror sends it directly as the `auth.hash`).
+stores). The mirror uses it for a SCRAM login like the apps do, and only falls back to sending it as
+the legacy `auth.hash` to a peer that doesn't offer SCRAM (never after the peer has done SCRAM once).
 
 - Reconnects on disconnect with exponential backoff (1 s → 64 s cap).
 - Bidirectional initial sync on connect; live events forwarded in both directions.
@@ -360,8 +392,8 @@ stores; the mirror sends it directly as the `auth.hash`).
 
 ### Auth
 
-Same protocol as Android: sends `SHA-256(password)` as hex in the `auth` message.
-No HMAC. `StashCrypto.passwordHash()` computes the SHA-256.
+Same protocol as Android: SCRAM login (`Scram` in `StashCrypto.swift`, PBKDF2 via CommonCrypto),
+legacy `SHA-256(password)` hex only for servers that don't offer SCRAM.
 
 ### Storage
 
@@ -386,7 +418,7 @@ Paths exposed (`res/xml/file_paths.xml`):
 - **File deduplication**: if the same file already exists in Stash (by SHA-256 hash), the incoming share is rejected with "Already in Stash" rather than duplicated.
 - **Sync deduplication**: if server and client hold the same file under different syncIds (detected by `file_hash`), the client keeps its own syncId and sends `delete_item` for the server's duplicate. One canonical copy, clean history.
 - **Thumbnail sync**: compressed 80×80 JPEG thumbnails (≈1–3 KB) are included in sync metadata so cloud-only items show a preview without downloading the full file. Omitted for `known_ids` to save bandwidth on reconnect.
-- **Password security**: password is never stored or transmitted in plaintext. SHA-256(password) is what leaves the device; the server stores `Argon2id(SHA-256(password))`. Per-IP rate limiting (5 failures / 60 s) limits brute-force attempts.
+- **Password security**: password is never stored or transmitted in plaintext. Clients store SHA-256(password) and log in with a per-connection SCRAM proof derived from it, so nothing replayable leaves the device; the server stores `Argon2id(SHA-256(password))` plus a SCRAM verifier. Login throttling (5 free failures per address, then lockouts that double (1 min → 1 h), IPv6 counted per /64, and a global limit that admits only previously signed-in devices during a distributed attack) limits brute-force attempts. New passwords need at least 12 characters.
 - **Tombstones**: deletes are durable — a tombstone row is written before the item is removed. On every reconnect the server replays tombstones to the client before accepting any sync data, making it impossible for an offline device to resurrect a deleted item.
 - **Chunked transfer with resume**: both uploads and downloads support resuming mid-transfer. The server tracks consecutive received chunks per upload; clients query before uploading. Downloads resume from the last delivered chunk index.
 - **Bounded concurrency**: upload and download pipelines each cap at 3 concurrent transfers to keep the WebSocket from saturating and progress bars from jumping.

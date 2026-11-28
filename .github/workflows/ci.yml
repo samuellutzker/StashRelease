@@ -31,7 +31,7 @@ jobs:
           workspaces: server
       - name: cargo clippy
         working-directory: server
-        run: cargo clippy -- -D warnings
+        run: cargo clippy --all-targets -- -D warnings
 
   rust-fmt:
     name: Rust fmt
@@ -54,9 +54,36 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+          # Keeps Gradle's downloads (incl. the Robolectric runtimes, see app/build.gradle) between
+          # runs, so most runs fetch nothing from Maven at all.
+          cache: gradle
       - name: Accept Android SDK licenses
         run: yes | $ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager --licenses 2>/dev/null || true
       - name: Create Room schema directory
         run: mkdir -p app/schemas
       - name: gradlew test
         run: ./gradlew testDebugUnitTest --no-daemon
+
+  web-e2e:
+    name: Web app (PWA) E2E
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install Playwright + Chromium
+        working-directory: server/e2e
+        run: npm install && npx playwright install --with-deps chromium
+      - name: Run end-to-end test
+        working-directory: server/e2e
+        run: ./run.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: web-e2e-screenshots
+          path: server/e2e/shots

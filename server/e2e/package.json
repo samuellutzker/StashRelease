@@ -1,0 +1,7 @@
+{
+  "name": "stash-web-e2e",
+  "private": true,
+  "description": "End-to-end test of the Stash web app (PWA) — see run.sh",
+  "scripts": { "test": "./run.sh" },
+  "devDependencies": { "playwright": "1.63.0" }
+}

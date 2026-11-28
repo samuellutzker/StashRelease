@@ -18,8 +18,8 @@ android {
         applicationId "com.slutzker.stash"
         minSdk 26
         targetSdk 35
-        versionCode 2
-        versionName "1.0"
+        versionCode 3
+        versionName "1.2"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -36,6 +36,15 @@ android {
 
     buildTypes {
         release {
+            // Without keystore.properties a release build falls back to the debug key — fine for a
+            // local test install, never for distribution (users couldn't update it in place). CI
+            // passes -PrequireReleaseKey=true so a missing key fails the build instead.
+            if (!keystorePropertiesFile.exists()) {
+                if (project.findProperty('requireReleaseKey') == 'true') {
+                    throw new GradleException("keystore.properties missing but -PrequireReleaseKey=true")
+                }
+                logger.warn("WARNING: no keystore.properties — release build is DEBUG-signed (not for distribution)")
+            }
             signingConfig keystorePropertiesFile.exists() ? signingConfigs.release : signingConfigs.debug
             minifyEnabled true
             shrinkResources true
@@ -51,12 +60,19 @@ android {
     kotlinOptions { jvmTarget = '17' }
 
     buildFeatures { viewBinding true }
+
+    // Robolectric (JVM tests that need a real Android SQLite, e.g. the Room migration chain).
+    testOptions { unitTests { includeAndroidResources = true } }
 }
 
 kapt {
     arguments {
         arg("room.schemaLocation", "$projectDir/schemas")
     }
+}
+
+configurations {
+    robolectricRuntime { transitive = false }
 }
 
 dependencies {
@@ -97,4 +113,26 @@ dependencies {
     testImplementation 'junit:junit:4.13.2'
     testImplementation 'org.jetbrains.kotlinx:kotlinx-coroutines-test:1.7.3'
     testImplementation 'org.json:json:20231013'
+    // Room migration + DAO tests on the JVM (TEST-8) — no emulator needed.
+    testImplementation 'org.robolectric:robolectric:4.14.1'
+    testImplementation 'androidx.test:core-ktx:1.6.1'
+    // The Android runtimes Robolectric needs: SDK 34 runs the tests (as in @Config), SDK 35 (the
+    // compileSdk) is used to load the app's resources. Robolectric would otherwise download these
+    // (~150 MB each) itself while the tests run, without retries or Gradle's cache — and that
+    // download fails now and then on CI. Fetched by Gradle instead (see below). When bumping
+    // Robolectric, the test SDK or compileSdk, update these to the ones Robolectric asks for (the
+    // test failure names the missing jar).
+    robolectricRuntime 'org.robolectric:android-all-instrumented:14-robolectric-10818077-i7'
+    robolectricRuntime 'org.robolectric:android-all-instrumented:15-robolectric-12650502-i7'
+}
+
+def robolectricDepsDir = layout.buildDirectory.dir('robolectric-deps')
+def fetchRobolectricRuntime = tasks.register('fetchRobolectricRuntime', Copy) {
+    from configurations.robolectricRuntime
+    into robolectricDepsDir
+}
+tasks.withType(Test).configureEach {
+    dependsOn fetchRobolectricRuntime
+    systemProperty 'robolectric.offline', 'true'
+    systemProperty 'robolectric.dependency.dir', robolectricDepsDir.get().asFile.absolutePath
 }

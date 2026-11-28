@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tokio::sync::{Mutex, Notify};
 use tracing::info;
 
-use crate::config::{hash_password, Config, TlsConfig};
+use crate::config::{hash_password_with_scram, Config, TlsConfig};
 
 struct SetupState {
     config_path: String,
@@ -69,7 +69,13 @@ async fn run_wizard(config_path: &str) {
         .route("/setup", post(post_setup))
         .route("/ready", get(get_ready_page))
         .route("/done", post(post_done))
-        .with_state(Arc::clone(&state));
+        .with_state(Arc::clone(&state))
+        .layer(axum::middleware::map_response(
+            |mut resp: axum::response::Response| async move {
+                crate::web::apply_security_headers("/", false, resp.headers_mut());
+                resp
+            },
+        ));
 
     let shutdown_state = Arc::clone(&state);
     axum::serve(listener, app)
@@ -97,19 +103,16 @@ fn open_browser(url: &str) {
     }
 }
 
-async fn get_setup_page() -> Html<&'static str> {
-    Html(SETUP_HTML)
+async fn get_setup_page() -> Html<String> {
+    Html(SETUP_HTML.replace("__STYLE__", SETUP_STYLE))
 }
 
 async fn post_setup(
     State(state): State<Arc<SetupState>>,
     Json(req): Json<SetupRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    if req.password.len() < 6 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Password must be at least 6 characters.".into(),
-        ));
+    if let Some(problem) = crate::config::password_problem(&req.password) {
+        return Err((StatusCode::BAD_REQUEST, problem));
     }
     if req.port == 0 {
         return Err((StatusCode::BAD_REQUEST, "Invalid port number.".into()));
@@ -122,12 +125,21 @@ async fn post_setup(
         data_dir
     };
 
+    let (password_hash, password_scram) = hash_password_with_scram(&req.password);
     let cfg = Config {
         bind: Some(format!("0.0.0.0:{}", req.port)),
-        password_hash: Some(hash_password(&req.password)),
+        password_hash: Some(password_hash),
+        password_scram: Some(password_scram),
+        allow_legacy_auth: None,
+        tombstone_retention_days: None,
         data_dir: Some(data_dir),
         max_file_size_mb: Some(req.max_file_size_mb.max(1)),
         web_bind: None,
+        web_tls: None,
+        web_cert_path: None,
+        web_key_path: None,
+        share_token_hash: None,
+        session_epoch: None,
         mirror: None,
         tls: if req.tls {
             Some(TlsConfig {
@@ -155,7 +167,9 @@ async fn get_ready_page(State(state): State<Arc<SetupState>>) -> Html<String> {
     let (port, tls) = {
         let guard = state.saved_info.lock().await;
         let Some(info) = &*guard else {
-            return Html("<p style='font-family:sans-serif;padding:20px'>Setup not yet complete. <a href='/'>Go back</a></p>".into());
+            return Html(format!(
+                "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\"><title>Stash — Setup</title><style>{SETUP_STYLE}</style></head><body><div class=\"card center\"><h1>Setup isn't finished yet</h1><p class=\"sub\" style=\"margin-top:8px\">Complete the first step to continue.</p><a class=\"btn\" style=\"display:inline-block;width:auto;text-decoration:none\" href=\"/\">Back to setup</a></div></body></html>"
+            ));
         };
         (info.port, info.tls)
     };
@@ -168,6 +182,7 @@ async fn get_ready_page(State(state): State<Arc<SetupState>>) -> Html<String> {
     let qr = qr_svg_inline(&url);
 
     let html = READY_HTML_TEMPLATE
+        .replace("__STYLE__", SETUP_STYLE)
         .replace("__QR_SVG__", &qr)
         .replace("__URL__", &url)
         .replace("__PORT__", &port.to_string())
@@ -198,41 +213,56 @@ pub(crate) fn qr_svg_inline(data: &str) -> String {
     }
 }
 
-const SETUP_HTML: &str = r#"<!DOCTYPE html>
+/// Shared stylesheet of the setup pages — the Android app's look, like the web UI's login.
+const SETUP_STYLE: &str = r#"*{margin:0;padding:0;box-sizing:border-box}
+:root{--primary:#1A237E;--bg:#F3F4F8;--surface:#FFFFFF;--text:#1A1A2E;--dim:#6B6F88;--divider:#E8EAED;--selected:#E8EAF6;--danger:#D32F2F;--ok:#2E7D32;color-scheme:light}
+body{font-family:Roboto,-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;color:var(--text);min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px;background:linear-gradient(180deg,var(--primary) 0,var(--primary) 38vh,var(--bg) 38vh)}
+.card{background:var(--surface);border-radius:18px;padding:32px 28px;width:100%;max-width:460px;box-shadow:0 4px 14px rgba(26,35,126,.16)}
+.brand{display:flex;align-items:center;gap:12px;margin-bottom:6px}
+.brand svg{border-radius:50%;flex-shrink:0}
+h1{font-size:24px;font-weight:700}
+.sub{color:var(--dim);font-size:14px;margin-bottom:24px;line-height:1.5}
+.field{margin-bottom:16px}
+label{display:block;font-size:13px;color:var(--dim);margin-bottom:6px}
+input[type=password],input[type=text],input[type=number]{width:100%;padding:12px 14px;background:var(--surface);border:1px solid #C5CAE0;border-radius:10px;color:var(--text);font-size:15px;font-family:inherit;outline:none;transition:border-color .15s,box-shadow .15s}
+input:focus{border-color:var(--primary);box-shadow:0 0 0 3px rgba(26,35,126,.12)}
+.row{display:flex;gap:12px}
+.row .field{flex:1;min-width:0}
+.check-row{display:flex;align-items:flex-start;gap:10px;font-size:14px;color:var(--text);cursor:pointer;padding:6px 0;margin-bottom:10px;line-height:1.4}
+.check-row input[type=checkbox]{width:18px;height:18px;accent-color:var(--primary);cursor:pointer;flex-shrink:0;margin-top:1px}
+.check-row small{display:block;color:var(--dim);font-size:12px}
+.btn{width:100%;padding:13px 28px;background:var(--primary);color:#fff;border:none;border-radius:26px;font-size:15px;font-weight:500;letter-spacing:.02em;cursor:pointer;margin-top:6px;transition:background .15s;box-shadow:0 1px 3px rgba(26,35,126,.2)}
+.btn:hover{background:#283593}
+.btn:disabled{opacity:.6;cursor:default}
+.err{color:var(--danger);font-size:13px;margin-top:10px;min-height:18px}
+.center{text-align:center}
+.center .brand{justify-content:center}
+.medal{width:72px;height:72px;border-radius:50%;background:var(--selected);box-shadow:0 0 0 6px #fff,0 0 0 7px var(--divider);display:flex;align-items:center;justify-content:center;margin:4px auto 18px}
+.qr-wrap{background:#fff;border:1px solid var(--divider);border-radius:14px;padding:12px;display:inline-block;margin:0 auto 16px}
+.qr-wrap svg{display:block;width:200px;height:200px}
+.url-box{background:var(--bg);border:1px solid var(--divider);border-radius:10px;padding:10px 14px;font-size:12px;word-break:break-all;margin-bottom:16px;color:var(--dim);text-align:left;font-family:ui-monospace,monospace}
+.info{font-size:14px;color:var(--dim);margin-bottom:22px;line-height:1.7}
+.info strong{color:var(--text)}
+.done{display:none;color:var(--ok);font-size:14px;margin-top:14px}
+@media(max-width:420px){.row{flex-direction:column;gap:0}.card{padding:26px 20px}}"#;
+
+const SETUP_HTML: &str = r##"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Stash Server — Setup</title>
+<meta name="theme-color" content="#1A237E">
+<title>Stash — Setup</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 108 108'><defs><linearGradient id='g' x1='0' y1='26' x2='0' y2='67' gradientUnits='userSpaceOnUse'><stop offset='0' stop-color='%23FFC246'/><stop offset='1' stop-color='%23FF8F00'/></linearGradient></defs><rect width='108' height='108' rx='16' fill='%231A237E'/><path fill='url(%23g)' d='M47,26 L61,26 L61,46 L69,46 L54,67 L39,46 L47,46 Z'/><path fill='none' stroke='%23FFFFFF' stroke-width='6' stroke-linecap='round' stroke-linejoin='round' d='M38,69 L44,81 L64,81 L70,69'/></svg>">
-<style>
-*{margin:0;padding:0;box-sizing:border-box}
-:root{--bg:#0f0f17;--surface:#1a1a2e;--surface2:#252540;--border:#2e2e50;--text:#e0e0f0;--dim:#7878a0;--accent:#FF8F00;--accent-h:#FFB300;--danger:#e05060}
-body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:var(--bg);color:var(--text);min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px}
-.card{background:var(--surface);border-radius:16px;padding:36px;width:100%;max-width:440px;box-shadow:0 8px 40px rgba(0,0,0,.5)}
-h1{font-size:22px;font-weight:700;margin-bottom:4px}
-.sub{color:var(--dim);font-size:13px;margin-bottom:28px;line-height:1.5}
-.field{margin-bottom:14px}
-label{display:block;font-size:13px;color:var(--dim);margin-bottom:5px}
-input[type=password],input[type=text],input[type=number]{width:100%;padding:11px 14px;background:var(--bg);border:1px solid var(--border);border-radius:8px;color:var(--text);font-size:15px;outline:none;transition:border-color .2s}
-input:focus{border-color:var(--accent)}
-.row{display:flex;gap:12px}
-.row .field{flex:1}
-.check-row{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--dim);cursor:pointer;padding:6px 0;margin-bottom:8px}
-.check-row input[type=checkbox]{width:16px;height:16px;accent-color:var(--accent);cursor:pointer;flex-shrink:0}
-.btn{width:100%;padding:12px;background:var(--accent);color:#fff;border:none;border-radius:8px;font-size:15px;font-weight:600;cursor:pointer;margin-top:6px;transition:background .2s}
-.btn:hover{background:var(--accent-h)}
-.btn:disabled{opacity:.5;cursor:default}
-.err{color:var(--danger);font-size:13px;margin-top:10px;min-height:18px}
-</style>
+<style>__STYLE__</style>
 </head>
 <body>
 <div class="card">
-  <h1>🗂  Stash Server Setup</h1>
-  <p class="sub">First-run configuration. Settings are saved to stash-server.toml alongside the server binary.</p>
+  <div class="brand"><svg width="44" height="44" viewBox="0 0 108 108" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><defs><linearGradient id="gS" x1="0" y1="26" x2="0" y2="67" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#FFC246"/><stop offset="1" stop-color="#FF8F00"/></linearGradient></defs><rect width="108" height="108" fill="#1A237E"/><path fill="url(#gS)" d="M47,26 L61,26 L61,46 L69,46 L54,67 L39,46 L47,46 Z"/><path fill="none" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round" stroke-linejoin="round" d="M38,69 L44,81 L64,81 L70,69"/></svg><h1>Set up Stash</h1></div>
+  <p class="sub">First-run setup of your Stash server. Settings are saved to stash-server.toml next to the server.</p>
 
   <div class="field"><label>Password</label>
-    <input type="password" id="pw" placeholder="Choose a password" autofocus></div>
+    <input type="password" id="pw" placeholder="At least 12 characters" autocomplete="new-password" autofocus></div>
   <div class="field"><label>Confirm password</label>
     <input type="password" id="pw2" placeholder="Repeat password"></div>
 
@@ -248,7 +278,7 @@ input:focus{border-color:var(--accent)}
 
   <label class="check-row">
     <input type="checkbox" id="tls" checked>
-    Enable TLS (self-signed cert — required for iOS &amp; Android)
+    <span>Enable TLS<small>Encrypts sync with a self-signed certificate — required for the iOS and Android apps.</small></span>
   </label>
 
   <button class="btn" id="btn" onclick="go()">Continue →</button>
@@ -261,7 +291,7 @@ async function go() {
   const err = document.getElementById('err');
   err.textContent = '';
   if (!pw)           { err.textContent = 'Password is required.'; return; }
-  if (pw.length < 6) { err.textContent = 'Password must be at least 6 characters.'; return; }
+  if ([...pw].length < 12) { err.textContent = 'Password must be at least 12 characters (a few random words work well).'; return; }
   if (pw !== pw2)    { err.textContent = 'Passwords do not match.'; return; }
   const port = parseInt(document.getElementById('port').value);
   if (!port || port < 1 || port > 65535) { err.textContent = 'Invalid port.'; return; }
@@ -291,37 +321,23 @@ async function go() {
 }
 </script>
 </body>
-</html>"#;
+</html>"##;
 
-const READY_HTML_TEMPLATE: &str = r#"<!DOCTYPE html>
+const READY_HTML_TEMPLATE: &str = r##"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Stash Server — Ready</title>
+<meta name="theme-color" content="#1A237E">
+<title>Stash — Ready</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 108 108'><defs><linearGradient id='g' x1='0' y1='26' x2='0' y2='67' gradientUnits='userSpaceOnUse'><stop offset='0' stop-color='%23FFC246'/><stop offset='1' stop-color='%23FF8F00'/></linearGradient></defs><rect width='108' height='108' rx='16' fill='%231A237E'/><path fill='url(%23g)' d='M47,26 L61,26 L61,46 L69,46 L54,67 L39,46 L47,46 Z'/><path fill='none' stroke='%23FFFFFF' stroke-width='6' stroke-linecap='round' stroke-linejoin='round' d='M38,69 L44,81 L64,81 L70,69'/></svg>">
-<style>
-*{margin:0;padding:0;box-sizing:border-box}
-:root{--bg:#0f0f17;--surface:#1a1a2e;--surface2:#252540;--border:#2e2e50;--text:#e0e0f0;--dim:#7878a0;--accent:#FF8F00;--accent-h:#FFB300;--green:#4caf50}
-body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:var(--bg);color:var(--text);min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px}
-.card{background:var(--surface);border-radius:16px;padding:36px;width:100%;max-width:480px;box-shadow:0 8px 40px rgba(0,0,0,.5);text-align:center}
-h1{font-size:22px;font-weight:700;margin-bottom:8px}
-.sub{color:var(--dim);font-size:14px;margin-bottom:24px;line-height:1.6}
-.qr-wrap{background:#fff;border-radius:12px;padding:12px;display:inline-block;margin:0 auto 20px}
-.qr-wrap svg{display:block;width:200px;height:200px}
-.url-box{background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:10px 14px;font-size:12px;word-break:break-all;margin-bottom:20px;color:var(--dim);text-align:left;font-family:monospace}
-.info{font-size:13px;color:var(--dim);margin-bottom:24px;line-height:1.7}
-.info strong{color:var(--text)}
-.btn{display:inline-block;padding:12px 36px;background:var(--accent);color:#fff;border:none;border-radius:8px;font-size:15px;font-weight:600;cursor:pointer;transition:background .2s}
-.btn:hover{background:var(--accent-h)}
-.btn:disabled{opacity:.5;cursor:default}
-.done{display:none;color:var(--green);font-size:14px;margin-top:14px}
-</style>
+<style>__STYLE__</style>
 </head>
 <body>
-<div class="card">
-  <h1>✅ Setup Complete</h1>
-  <p class="sub">Scan the QR code with the Stash app to configure it automatically,<br>then click Start Server.</p>
+<div class="card center">
+  <div class="medal"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#1A237E" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5,12.5 L10,17.5 L19,7"/></svg></div>
+  <h1>Setup complete</h1>
+  <p class="sub">Scan the QR code with the Stash app to connect it automatically, then start the server.</p>
 
   <div class="qr-wrap">__QR_SVG__</div>
 
@@ -329,11 +345,11 @@ h1{font-size:22px;font-weight:700;margin-bottom:8px}
 
   <p class="info">
     Port: <strong>__PORT__</strong> &nbsp;·&nbsp; TLS: <strong>__TLS__</strong><br>
-    Open the Stash app → Settings → Scan QR
+    In the Stash app: Settings → Scan QR
   </p>
 
-  <button class="btn" id="startBtn" onclick="startServer()">Start Server →</button>
-  <div class="done" id="doneMsg">Server is starting… you can close this tab.</div>
+  <button class="btn" id="startBtn" onclick="startServer()">Start server</button>
+  <div class="done" id="doneMsg">✓ The server is starting — you can close this tab.</div>
 </div>
 <script>
 async function startServer() {
@@ -344,9 +360,9 @@ async function startServer() {
     btn.style.display = 'none';
     document.getElementById('doneMsg').style.display = 'block';
   } catch(e) {
-    btn.disabled = false; btn.textContent = 'Start Server →';
+    btn.disabled = false; btn.textContent = 'Start server';
   }
 }
 </script>
 </body>
-</html>"#;
+</html>"##;

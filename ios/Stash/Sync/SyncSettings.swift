@@ -7,11 +7,17 @@ struct SyncSettings {
 
     static var host: String {
         get { d.string(forKey: "stash.host") ?? "" }
-        set { d.set(newValue, forKey: "stash.host") }
+        set {
+            if newValue != host { resetScram() }   // a different server
+            d.set(newValue, forKey: "stash.host")
+        }
     }
     static var port: Int {
         get { let p = d.integer(forKey: "stash.port"); return p == 0 ? 9876 : p }
-        set { d.set(newValue, forKey: "stash.port") }
+        set {
+            if newValue != port { resetScram() }
+            d.set(newValue, forKey: "stash.port")
+        }
     }
     static var passwordHash: String {
         get { d.string(forKey: "stash.pwhash") ?? "" }
@@ -46,6 +52,32 @@ struct SyncSettings {
 
     static func setPassword(_ password: String) {
         passwordHash = StashCrypto.passwordHash(password)
+        // Re-entering the password also forgets learned SCRAM state — the way out if the server
+        // was reinstalled and no longer offers SCRAM.
+        resetScram()
+    }
+
+    /// Set once this server completed a SCRAM login with a valid server signature; from then on
+    /// we refuse to fall back to the legacy (replayable) login with it.
+    static var scramRequired: Bool {
+        get { d.bool(forKey: "stash.scramrequired") }
+        set { d.set(newValue, forKey: "stash.scramrequired") }
+    }
+
+    /// Cached SaltedPassword for these SCRAM params (PBKDF2 is slow by design).
+    static func scramSalted(for p: Scram.Params) -> Data? {
+        let parts = (d.string(forKey: "stash.scramsalted") ?? "").split(separator: "|").map(String.init)
+        guard parts.count == 3, parts[0] == p.salt, parts[1] == String(p.iterations) else { return nil }
+        return Data(base64Encoded: parts[2])
+    }
+
+    static func setScramSalted(_ salted: Data, for p: Scram.Params) {
+        d.set("\(p.salt)|\(p.iterations)|\(salted.base64EncodedString())", forKey: "stash.scramsalted")
+    }
+
+    static func resetScram() {
+        d.removeObject(forKey: "stash.scramrequired")
+        d.removeObject(forKey: "stash.scramsalted")
     }
 
     static var isConfigured: Bool {

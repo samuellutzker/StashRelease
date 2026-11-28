@@ -78,9 +78,21 @@ interface StashDao {
     @Query("UPDATE stash_items SET content = :content, title = :title, updatedAt = :updatedAt WHERE id = :id")
     suspend fun updateEdited(id: Long, content: String, title: String, updatedAt: Long)
 
-    /** Apply a newer edit received from the server (matched by syncId). */
-    @Query("UPDATE stash_items SET title = :title, content = :content, isPinned = :isPinned, updatedAt = :updatedAt WHERE syncId = :syncId")
-    suspend fun applyRemoteEdit(syncId: String, title: String, content: String, isPinned: Boolean, updatedAt: Long)
+    /** Apply a newer edit received from the server (matched by syncId). Same rules as
+     *  `StashItem.withRemoteEdit` in SyncReducer.kt — keep the two in step. */
+    @Query("""UPDATE stash_items SET title = :title, content = :content, isPinned = :isPinned,
+        updatedAt = :updatedAt,
+        mimeType = CASE
+            WHEN :mimeType = '' THEN mimeType
+            WHEN type = 'link' AND mediaLocalPath != '' AND :mimeType = 'text/plain' THEN mimeType
+            ELSE :mimeType END,
+        fileHash = CASE WHEN :fileHash = '' THEN fileHash ELSE :fileHash END,
+        serverHasFile = :serverHasFile
+        WHERE syncId = :syncId""")
+    suspend fun applyRemoteEdit(
+        syncId: String, title: String, content: String, isPinned: Boolean, updatedAt: Long,
+        mimeType: String, fileHash: String, serverHasFile: Boolean,
+    )
 
     @Query("UPDATE stash_items SET thumbnailPath = :path WHERE id = :id")
     suspend fun updateThumbnailPath(id: Long, path: String)

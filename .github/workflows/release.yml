@@ -98,19 +98,59 @@ jobs:
   apk:
     name: Android APK
     runs-on: ubuntu-latest
+    # Sign with a stable release key from repository secrets. Without them, no APK is attached:
+    # a debug-signed APK has a different throwaway key on every CI run, so users could never
+    # update one release to the next. Secrets (Settings → Secrets and variables → Actions):
+    #   ANDROID_KEYSTORE_BASE64   base64 of the .jks keystore (base64 -w0 stash-release.jks)
+    #   ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD
+    env:
+      HAS_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
     steps:
+      - name: Skip unsigned APK
+        if: env.HAS_KEYSTORE != 'true'
+        run: echo "::warning::No ANDROID_KEYSTORE_BASE64 secret — skipping the APK (a debug-signed APK can't be updated in place)."
       - uses: actions/checkout@v4
+        if: env.HAS_KEYSTORE == 'true'
       - uses: actions/setup-java@v4
+        if: env.HAS_KEYSTORE == 'true'
         with:
           distribution: temurin
           java-version: '17'
       - name: Accept Android SDK licenses
+        if: env.HAS_KEYSTORE == 'true'
         run: yes | $ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager --licenses 2>/dev/null || true
       - name: Create Room schema directory
+        if: env.HAS_KEYSTORE == 'true'
         run: mkdir -p app/schemas
+      - name: Restore signing key
+        if: env.HAS_KEYSTORE == 'true'
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PW: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PW: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          {
+            echo "storeFile=$RUNNER_TEMP/release.jks"
+            echo "storePassword=$STORE_PW"
+            echo "keyAlias=$KEY_ALIAS"
+            echo "keyPassword=$KEY_PW"
+          } > keystore.properties
       - name: Build release APK
-        run: ./gradlew assembleRelease --no-daemon
+        if: env.HAS_KEYSTORE == 'true'
+        run: ./gradlew assembleRelease --no-daemon -PrequireReleaseKey=true
+      - name: Check the APK is release-signed
+        if: env.HAS_KEYSTORE == 'true'
+        run: |
+          APKSIGNER=$(ls "$ANDROID_SDK_ROOT"/build-tools/*/apksigner | sort -V | tail -1)
+          "$APKSIGNER" verify --print-certs app/build/outputs/apk/release/app-release.apk | tee certs.txt
+          if grep -q "CN=Android Debug" certs.txt; then echo "::error::APK is debug-signed"; exit 1; fi
+      - name: Remove signing material
+        if: always() && env.HAS_KEYSTORE == 'true'
+        run: rm -f keystore.properties "$RUNNER_TEMP/release.jks"
       - uses: actions/upload-artifact@v4
+        if: env.HAS_KEYSTORE == 'true'
         with:
           name: stash-android.apk
           path: app/build/outputs/apk/release/app-release.apk
@@ -126,10 +166,14 @@ jobs:
 
       - name: Generate SHA256SUMS
         working-directory: dist
-        run: sha256sum *.tar.gz *.zip *.apk > SHA256SUMS
+        # The APK is absent when no signing key is configured (see the apk job).
+        run: |
+          shopt -s nullglob
+          sha256sum *.tar.gz *.zip *.apk > SHA256SUMS
 
       - uses: softprops/action-gh-release@v2
         with:
+          fail_on_unmatched_files: false
           files: |
             dist/*.tar.gz
             dist/*.zip

@@ -170,9 +170,14 @@ impl Database {
             if incoming_updated <= stored_updated {
                 return Ok(UpsertResult::Unchanged);
             }
-            // created_at is immutable; has_file and thumbnail_b64 are left untouched.
+            // created_at is immutable; has_file and thumbnail_b64 are left untouched. A link with
+            // server-fetched media also keeps its mime_type: that comes from the fetch (set_mime_type,
+            // which doesn't bump updated_at), and clients that never saw it (web, iOS) would otherwise
+            // regress it to text/plain on an ordinary comment edit (review L2).
             conn.execute(
-                "UPDATE items SET title=?1, content=?2, item_type=?3, mime_type=?4,
+                "UPDATE items SET title=?1, content=?2, item_type=?3,
+                 mime_type = CASE WHEN item_type = 'link' AND ?3 = 'link' AND has_file = 1
+                                  THEN mime_type ELSE ?4 END,
                  is_pinned=?5, file_hash=?6, updated_at=?7 WHERE id=?8",
                 params![
                     item.title,
@@ -279,6 +284,16 @@ impl Database {
             |r| r.get(0),
         )?;
         Ok(count > 0)
+    }
+
+    /// Which items have a thumbnail, without loading the thumbnails themselves (base64 images can
+    /// dominate the table's size).
+    pub fn thumbnail_presence(&self) -> Result<std::collections::HashMap<String, bool>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt =
+            conn.prepare("SELECT id, COALESCE(length(thumbnail_b64), 0) > 0 FROM items")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))?;
+        rows.collect()
     }
 
     pub fn set_has_file(&self, id: &str, has_file: bool) -> Result<()> {
@@ -446,6 +461,48 @@ mod tests {
         let r = db.upsert_item(&item("a", "older", 200, 0)).unwrap();
         assert_eq!(r, UpsertResult::Unchanged);
         assert_eq!(db.get_item("a").unwrap().unwrap().title, "v1");
+    }
+
+    #[test]
+    fn thumbnail_presence_reports_without_loading_thumbnails() {
+        let db = mem_db();
+        let mut with = item("a", "v1", 100, 100);
+        with.thumbnail_b64 = "AAAA".into();
+        db.upsert_item(&with).unwrap();
+        db.upsert_item(&item("b", "v1", 100, 100)).unwrap();
+        let p = db.thumbnail_presence().unwrap();
+        assert_eq!(p.get("a"), Some(&true));
+        assert_eq!(p.get("b"), Some(&false));
+        assert_eq!(p.len(), 2);
+    }
+
+    #[test]
+    fn link_edit_keeps_fetched_media_mime() {
+        // Review L2: a link whose media the server fetched (has_file + video mime) must keep that
+        // mime when a client that never saw it edits the comment with a stale text/plain.
+        let db = mem_db();
+        let mut link = item("a", "v1", 100, 100);
+        link.item_type = "link".into();
+        link.mime_type = "text/plain".into();
+        db.upsert_item(&link).unwrap();
+        db.set_has_file("a", true).unwrap();
+        db.set_mime_type("a", "video/mp4").unwrap();
+
+        let mut edit = link.clone();
+        edit.title = "edited".into();
+        edit.updated_at = 200;
+        assert_eq!(db.upsert_item(&edit).unwrap(), UpsertResult::Updated);
+        let got = db.get_item("a").unwrap().unwrap();
+        assert_eq!(got.title, "edited");
+        assert_eq!(got.mime_type, "video/mp4");
+
+        // Without server media, edits still set the mime as before.
+        db.set_has_file("a", false).unwrap();
+        let mut edit2 = edit.clone();
+        edit2.updated_at = 300;
+        edit2.mime_type = "text/plain".into();
+        db.upsert_item(&edit2).unwrap();
+        assert_eq!(db.get_item("a").unwrap().unwrap().mime_type, "text/plain");
     }
 
     #[test]

@@ -5,8 +5,17 @@ use serde::{Deserialize, Serialize};
 pub enum ServerMsg {
     Challenge {
         nonce: String,
+        /// SCRAM parameters (see `auth.rs`). Absent when the server has no verifier yet; clients
+        /// then fall back to legacy auth (unless they've already done SCRAM with this server).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scram: Option<crate::auth::ScramParams>,
     },
-    AuthOk,
+    AuthOk {
+        /// Base64 SCRAM server signature, present when the client authenticated with a proof. The
+        /// client must check it: only a server holding the verifier can produce it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_signature: Option<String>,
+    },
     AuthFail,
     SyncMeta {
         items: Vec<Item>,
@@ -95,10 +104,17 @@ pub struct MediaFormat {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
-    /// hash: SHA-256 hex of the password. known_ids: item syncIds the client already has
-    /// (server omits thumbnail_b64 for these in the SyncMeta response).
+    /// Either SCRAM (`client_nonce` + `proof`, see `auth.rs`) or legacy (`hash`: the SHA-256 hex
+    /// of the password — replayable, kept for older clients). known_ids: item syncIds the client
+    /// already has (server omits thumbnail_b64 for these in the SyncMeta response).
     Auth {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
         hash: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_nonce: Option<String>,
+        /// Base64 SCRAM ClientProof.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proof: Option<String>,
         #[serde(default)]
         known_ids: Vec<String>,
     },

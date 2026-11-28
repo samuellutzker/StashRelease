@@ -7,6 +7,41 @@ import kotlinx.coroutines.sync.withLock
 
 internal val LINK_TEXT = listOf("link", "text")
 
+/** A newer server version of an existing item, as applied by [ItemStore.applyRemoteEdit]. */
+data class RemoteEdit(
+    val syncId: String,
+    val title: String,
+    val content: String,
+    val isPinned: Boolean,
+    val updatedAt: Long,
+    val mimeType: String,
+    val fileHash: String,
+    val serverHasFile: Boolean,
+)
+
+/**
+ * How a [RemoteEdit] changes a local row — the reference semantics; `StashDao.applyRemoteEdit`'s
+ * SQL implements exactly this (PAR-2: mime/hash/file presence used to be dropped, so e.g. a link's
+ * fetched-media mime or a file that became available on the server never reached this device).
+ *  - mimeType / fileHash: taken from the server unless it sends them blank. A link whose media is
+ *    on this device keeps its probed media mime against a plain "text/plain".
+ *  - serverHasFile: the server is the source of truth.
+ *  - type is never changed by an edit (the local file handling depends on it).
+ */
+fun StashItem.withRemoteEdit(e: RemoteEdit): StashItem = copy(
+    title = e.title,
+    content = e.content,
+    isPinned = e.isPinned,
+    updatedAt = e.updatedAt,
+    mimeType = when {
+        e.mimeType.isBlank() -> mimeType
+        type == "link" && mediaLocalPath.isNotBlank() && e.mimeType == "text/plain" -> mimeType
+        else -> e.mimeType
+    },
+    fileHash = e.fileHash.ifBlank { fileHash },
+    serverHasFile = e.serverHasFile,
+)
+
 /**
  * Whether an item should be auto-downloaded during a "download all on sync" pass. We download it
  * only when the server actually has the file, we don't have it locally, and the user did NOT
@@ -87,7 +122,16 @@ class SyncReducer(
                     }
                 } else existing.content
                 store.applyRemoteEdit(
-                    serverItem.id, serverItem.title, newContent, serverItem.isPinned, serverItem.updatedAt
+                    RemoteEdit(
+                        syncId = serverItem.id,
+                        title = serverItem.title,
+                        content = newContent,
+                        isPinned = serverItem.isPinned,
+                        updatedAt = serverItem.updatedAt,
+                        mimeType = serverItem.mimeType,
+                        fileHash = serverItem.fileHash,
+                        serverHasFile = serverItem.hasFile,
+                    )
                 )
                 return@withLock Result.Updated
             }

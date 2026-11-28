@@ -343,9 +343,20 @@ struct ItemRow: View {
             if item.isPinned {
                 Image(systemName: "pin.fill").font(.caption2).foregroundStyle(.orange)
             }
+            mediaBadge
             transferIndicator
         }
         .padding(.vertical, 2)
+    }
+
+    /// Discrete indicator that a link has downloaded media attached (the server fetched it):
+    /// a small monochrome SF Symbol — ▶ for video, ♪ for audio — so a bare link is
+    /// distinguishable from one with media without opening it. Mirrors the Android list badge.
+    @ViewBuilder private var mediaBadge: some View {
+        if item.type == "link" && item.hasFile {
+            Image(systemName: item.mimeType.hasPrefix("audio/") ? "music.note" : "play.circle")
+                .font(.caption2).foregroundStyle(.secondary)
+        }
     }
 
     @ViewBuilder private var thumbnail: some View {

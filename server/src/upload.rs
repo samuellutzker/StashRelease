@@ -162,6 +162,24 @@ impl UploadRegistry {
     }
 }
 
+/// Parse a `.count` file into `(total_chunks, consecutive_received)`.
+/// New format is "total consecutive"; a legacy single value is treated as an
+/// unknown-layout consecutive count `(0, n)` so it won't be trusted across a chunk-size change.
+fn read_count(path: &std::path::Path) -> (u32, u32) {
+    let s = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(_) => return (0, 0),
+    };
+    let mut it = s.split_whitespace();
+    let first = it.next().and_then(|x| x.parse::<u32>().ok());
+    let second = it.next().and_then(|x| x.parse::<u32>().ok());
+    match (first, second) {
+        (Some(total), Some(consecutive)) => (total, consecutive),
+        (Some(consecutive), None) => (0, consecutive),
+        _ => (0, 0),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,23 +290,5 @@ mod tests {
         let tmp = TempDir::new();
         let reg = UploadRegistry::new(tmp.path());
         assert_eq!(reg.query_state("nope", 4), 0);
-    }
-}
-
-/// Parse a `.count` file into `(total_chunks, consecutive_received)`.
-/// New format is "total consecutive"; a legacy single value is treated as an
-/// unknown-layout consecutive count `(0, n)` so it won't be trusted across a chunk-size change.
-fn read_count(path: &std::path::Path) -> (u32, u32) {
-    let s = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(_) => return (0, 0),
-    };
-    let mut it = s.split_whitespace();
-    let first = it.next().and_then(|x| x.parse::<u32>().ok());
-    let second = it.next().and_then(|x| x.parse::<u32>().ok());
-    match (first, second) {
-        (Some(total), Some(consecutive)) => (total, consecutive),
-        (Some(consecutive), None) => (0, consecutive),
-        _ => (0, 0),
     }
 }

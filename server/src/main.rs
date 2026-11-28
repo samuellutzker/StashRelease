@@ -9,19 +9,22 @@ mod protocol;
 mod ratelimit;
 mod session;
 mod setup;
+mod thumb;
 mod tls;
 mod upload;
 mod web;
+mod webapp;
+mod ytdlp;
 
 use tracing::{error, info, warn};
 
 use clap::{Parser, Subcommand};
 use std::net::SocketAddr;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_tungstenite::accept_async;
 
-use config::{hash_password, Config};
+use config::Config;
 use db::Database;
 use ratelimit::RateLimiter;
 use session::ClientRegistry;
@@ -42,6 +45,24 @@ struct Cli {
     password_hash: Option<String>,
     #[arg(long)]
     data_dir: Option<String>,
+
+    #[command(flatten)]
+    web: WebArgs,
+}
+
+/// Web UI options; override `web_bind` / `web_cert_path` / `web_key_path` from the config file.
+#[derive(clap::Args, Debug, Default)]
+struct WebArgs {
+    /// Address for the web UI, e.g. 0.0.0.0:9877 (default 127.0.0.1:9877).
+    #[arg(long, global = true, value_name = "ADDR")]
+    web_bind: Option<String>,
+    /// PEM certificate (full chain) for the web UI, e.g. from `tailscale cert` or Let's Encrypt.
+    /// Re-read automatically when the file changes. Needs --web-key.
+    #[arg(long, global = true, value_name = "PEM", requires = "web_key")]
+    web_cert: Option<String>,
+    /// PEM private key belonging to --web-cert.
+    #[arg(long, global = true, value_name = "PEM", requires = "web_cert")]
+    web_key: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -77,20 +98,50 @@ async fn main() {
             password_hash,
             data_dir,
         }) => {
-            cmd_run(&cli.config, bind, password_hash, data_dir).await;
+            cmd_run(&cli.config, bind, password_hash, data_dir, cli.web).await;
         }
-        None => cmd_run(&cli.config, cli.bind, cli.password_hash, cli.data_dir).await,
+        None => {
+            cmd_run(
+                &cli.config,
+                cli.bind,
+                cli.password_hash,
+                cli.data_dir,
+                cli.web,
+            )
+            .await
+        }
     }
 }
 
 fn cmd_set_password(config_path: &str, password: &str) {
-    let hash = hash_password(password);
     let mut cfg = if std::path::Path::new(config_path).exists() {
         Config::load(config_path).unwrap_or_default()
     } else {
         Config::default()
     };
+    // The Docker entrypoint runs this on every start. If the password is unchanged and the SCRAM
+    // verifier is intact, leave both alone: a new salt would make every device re-derive its key.
+    let unchanged = cfg
+        .password_hash
+        .as_deref()
+        .is_some_and(|h| auth::verify_hash(h, &config::sha256_hex(password)))
+        && cfg
+            .password_scram
+            .as_deref()
+            .and_then(auth::ScramVerifier::parse)
+            .zip(cfg.password_hash.as_deref())
+            .is_some_and(|(v, h)| v.matches_hash(h));
+    if unchanged {
+        info!("Password unchanged; '{}' left as is.", config_path);
+        return;
+    }
+    if let Some(problem) = config::password_problem(password) {
+        error!("{problem} Password not changed.");
+        std::process::exit(2);
+    }
+    let (hash, scram) = config::hash_password_with_scram(password);
     cfg.password_hash = Some(hash);
+    cfg.password_scram = Some(scram);
     match Config::save(config_path, &cfg) {
         Ok(_) => info!("Password hash saved to '{}'.", config_path),
         Err(e) => error!("Error saving config: {e}"),
@@ -119,11 +170,12 @@ async fn cmd_run(
     bind_override: Option<String>,
     hash_override: Option<String>,
     data_dir_override: Option<String>,
+    web_args: WebArgs,
 ) {
     // First-run: if no valid config exists, open the setup wizard and block until done.
     setup::run_if_needed(config_path).await;
 
-    let file_cfg = if std::path::Path::new(config_path).exists() {
+    let mut file_cfg = if std::path::Path::new(config_path).exists() {
         Config::load(config_path).unwrap_or_else(|e| {
             warn!("Config warning: {e}");
             Config::default()
@@ -131,11 +183,20 @@ async fn cmd_run(
     } else {
         Config::default()
     };
+    // Command-line options win over the config file.
+    if let Some(b) = web_args.web_bind {
+        file_cfg.web_bind = Some(b);
+    }
+    if let (Some(c), Some(k)) = (web_args.web_cert, web_args.web_key) {
+        file_cfg.web_cert_path = Some(c);
+        file_cfg.web_key_path = Some(k);
+    }
 
     let bind = bind_override
         .or(file_cfg.bind)
         .unwrap_or_else(|| "0.0.0.0:9876".to_string());
 
+    let hash_override_set = hash_override.is_some();
     let password_hash = hash_override.or(file_cfg.password_hash).unwrap_or_else(|| {
         error!("No password hash set. Run `stash-server set-password --password <pw>` first.");
         std::process::exit(1);
@@ -150,12 +211,45 @@ async fn cmd_run(
         std::process::exit(1);
     }
 
+    // Sync auth: SCRAM when a verifier exists (see auth.rs); legacy raw-hash logins for older
+    // apps unless `allow_legacy_auth = false`. Only persist an upgraded verifier into the config
+    // file if the hash came from it (not from --password-hash).
+    let from_file = !hash_override_set;
+    let allow_legacy = file_cfg.allow_legacy_auth.unwrap_or(true);
+    let auth_store = auth::AuthStore::new(
+        password_hash,
+        if from_file {
+            file_cfg.password_scram.as_deref()
+        } else {
+            None
+        },
+        allow_legacy,
+        from_file.then(|| config_path.to_string()),
+    );
+    auth_store.set_session_epoch(file_cfg.session_epoch.unwrap_or(0));
+    if !auth_store.has_scram() {
+        info!(
+            "sync auth: no SCRAM verifier yet — it is created on the first login from a device \
+             (or run `stash-server set-password`)"
+        );
+    }
+    if allow_legacy {
+        info!(
+            "sync auth: legacy (replayable) login still accepted for older apps; set \
+             allow_legacy_auth = false in the config once all devices are updated"
+        );
+    }
+
     let data_dir = expand_tilde(
         &data_dir_override
             .or(file_cfg.data_dir)
             .unwrap_or_else(|| "./data".to_string()),
     );
     let max_file_size_mb = file_cfg.max_file_size_mb.unwrap_or(2048);
+    let tombstone_retention_days = file_cfg
+        .tombstone_retention_days
+        .filter(|d| *d > 0)
+        .unwrap_or(config::DEFAULT_TOMBSTONE_RETENTION_DAYS);
     let web_bind = file_cfg
         .web_bind
         .unwrap_or_else(|| "127.0.0.1:9877".to_string());
@@ -170,6 +264,7 @@ async fn cmd_run(
     let registry = Arc::new(ClientRegistry::new());
     let upload_registry = Arc::new(UploadRegistry::new(&data_dir));
     let listener = TcpListener::bind(&bind).await.expect("cannot bind");
+    thumb::spawn_backfill(Arc::clone(&db), Arc::clone(&data_dir));
 
     // Optional TLS for the sync WebSocket (wss://).
     let tls = match file_cfg.tls.as_ref().filter(|t| t.enabled) {
@@ -210,18 +305,42 @@ async fn cmd_run(
         );
     }
 
-    // Prune tombstones older than 30 days at startup, then every 24 hours.
+    // Prune old tombstones at startup, then every 24 hours. A tombstone is what stops a device that
+    // was offline during a delete from re-uploading the item, so it must outlive any realistic
+    // offline stretch (SYNC-4: the old 30 days let a phone back from a long trip resurrect
+    // deletions). They are tiny rows, so default to a year; `tombstone_retention_days` tunes it.
     {
         let db = Arc::clone(&db);
+        let days = tombstone_retention_days;
         tokio::spawn(async move {
-            const THIRTY_DAYS_MS: i64 = 30 * 24 * 60 * 60 * 1_000;
+            let retention_ms = i64::from(days) * 24 * 60 * 60 * 1_000;
             loop {
-                match db.prune_tombstones(THIRTY_DAYS_MS) {
+                match db.prune_tombstones(retention_ms) {
                     Ok(0) => info!("tombstone GC: nothing to prune"),
-                    Ok(n) => info!("tombstone GC: pruned {n} tombstone(s) older than 30 days"),
+                    Ok(n) => info!("tombstone GC: pruned {n} tombstone(s) older than {days} days"),
                     Err(e) => warn!("tombstone GC error: {e}"),
                 }
                 tokio::time::sleep(tokio::time::Duration::from_secs(24 * 60 * 60)).await;
+            }
+        });
+    }
+
+    // yt-dlp breaks whenever YouTube changes its player code, so keep it fresh while the process
+    // runs. The first attempt runs right away: it installs the server-managed copy in
+    // <data_dir>/bin on first start (see ytdlp.rs). Disable with STASH_YTDLP_AUTOUPDATE=0, tune with
+    // STASH_YTDLP_UPDATE_HOURS (default 24).
+    ytdlp::init(&data_dir);
+    let ytdlp_every = ytdlp::update_interval();
+    ytdlp::log_startup_status(ytdlp_every.is_some());
+    if let Some(every) = ytdlp_every {
+        info!(
+            "yt-dlp auto-update enabled: every {}h (STASH_YTDLP_AUTOUPDATE=0 disables)",
+            every.as_secs() / 3600
+        );
+        tokio::spawn(async move {
+            loop {
+                ytdlp::run_update().await;
+                tokio::time::sleep(every).await;
             }
         });
     }
@@ -234,10 +353,66 @@ async fn cmd_run(
             t.fingerprint
         );
     }
-    info!("web UI listening on {web_bind}  (set web_bind=\"0.0.0.0:9877\" in conf.toml for LAN access)");
+    // SEC-5: the web UI takes the admin password; serve it over TLS when possible. A dedicated,
+    // CA-issued web certificate (web_cert_path/web_key_path — needed to install the web app on a
+    // phone) wins; otherwise the [tls] certificate is used, unless web_tls = false.
+    let web_cert = match (&file_cfg.web_cert_path, &file_cfg.web_key_path) {
+        (Some(c), Some(k)) => {
+            let (c, k) = (expand_tilde(c), expand_tilde(k));
+            match tls::ReloadingCert::load(&c, &k) {
+                Ok(rc) => {
+                    info!("web UI certificate: {c} (reloaded automatically when renewed)");
+                    Some(rc)
+                }
+                Err(e) => {
+                    error!("web UI certificate could not be loaded ({e:#}) — falling back");
+                    None
+                }
+            }
+        }
+        (None, None) => None,
+        _ => {
+            warn!("set both web_cert_path and web_key_path to use a web UI certificate");
+            None
+        }
+    };
+    let web_acceptor = if let Some(rc) = &web_cert {
+        let rc2 = Arc::clone(rc);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+                match rc2.reload_if_changed() {
+                    Ok(true) => info!("web UI certificate renewed — now serving {}", rc2.fingerprint()),
+                    Ok(false) => {}
+                    Err(e) => warn!("web UI certificate changed but could not be loaded ({e:#}); keeping the current one"),
+                }
+            }
+        });
+        Some(rc.acceptor())
+    } else if file_cfg.web_tls.unwrap_or(true) {
+        tls.as_ref().map(|t| t.acceptor.clone())
+    } else {
+        None
+    };
+    let web_scheme = if web_acceptor.is_some() {
+        "https"
+    } else {
+        "http"
+    };
+    info!("web UI listening on {web_scheme}://{web_bind}  (--web-bind 0.0.0.0:9877, or web_bind in the config file, for LAN access)");
+    let web_is_local = web_bind
+        .parse::<std::net::SocketAddr>()
+        .map(|a| a.ip().is_loopback())
+        .unwrap_or(false);
+    if web_acceptor.is_none() && !web_is_local {
+        warn!(
+            "web UI is reachable from the network over plain HTTP — the admin password and session \
+             cookie can be sniffed. Enable [tls] (the web UI then uses HTTPS) or bind it to 127.0.0.1"
+        );
+    }
 
-    // Shared mutable password hash: RwLock lets the web UI update it live.
-    let password_hash: Arc<RwLock<String>> = Arc::new(RwLock::new(password_hash));
+    // Shared credential store: the web UI updates it live on a password change.
+    let auth_store: Arc<auth::AuthStore> = Arc::new(auth_store);
 
     // Shared rate limiter for both WS and web login.
     let rate_limiter = Arc::new(RateLimiter::new());
@@ -246,7 +421,7 @@ async fn cmd_run(
     {
         let web_state = Arc::new(web::WebState {
             db: Arc::clone(&db),
-            password_hash: Arc::clone(&password_hash),
+            auth: Arc::clone(&auth_store),
             config_path: config_path.to_string(),
             data_dir: Arc::clone(&data_dir),
             registry: Arc::clone(&registry),
@@ -255,6 +430,9 @@ async fn cmd_run(
             mirror_configured,
             tls_fingerprint: tls.as_ref().map(|t| t.fingerprint.clone()),
             rate_limiter: Arc::clone(&rate_limiter),
+            secure_cookies: web_acceptor.is_some(),
+            hsts: web_cert.is_some(),
+            share_token_hash: std::sync::RwLock::new(file_cfg.share_token_hash.clone()),
         });
         let web_addr: std::net::SocketAddr = web_bind.parse().unwrap_or_else(|_| {
             warn!("Invalid web_bind '{web_bind}', using 127.0.0.1:9877");
@@ -265,12 +443,15 @@ async fn cmd_run(
             let listener = tokio::net::TcpListener::bind(web_addr)
                 .await
                 .expect("cannot bind web UI listener");
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .await
-            .expect("web UI server error");
+            match web_acceptor {
+                Some(acceptor) => web::serve_tls(listener, app, acceptor).await,
+                None => axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
+                .await
+                .expect("web UI server error"),
+            }
         });
     }
 
@@ -282,11 +463,11 @@ async fn cmd_run(
                 continue;
             }
         };
-        let (db, registry, upload_registry, password_hash, data_dir, mirror_tx, tls, rate_limiter) = (
+        let (db, registry, upload_registry, auth_store, data_dir, mirror_tx, tls, rate_limiter) = (
             Arc::clone(&db),
             Arc::clone(&registry),
             Arc::clone(&upload_registry),
-            Arc::clone(&password_hash),
+            Arc::clone(&auth_store),
             Arc::clone(&data_dir),
             mirror_tx.clone(),
             tls.clone(),
@@ -302,7 +483,7 @@ async fn cmd_run(
                             db,
                             registry,
                             upload_registry,
-                            password_hash,
+                            auth_store,
                             data_dir,
                             max_file_size_mb,
                             mirror_tx,
@@ -322,7 +503,7 @@ async fn cmd_run(
                         db,
                         registry,
                         upload_registry,
-                        password_hash,
+                        auth_store,
                         data_dir,
                         max_file_size_mb,
                         mirror_tx,
@@ -345,7 +526,7 @@ async fn handle_connection<S>(
     db: Arc<Database>,
     registry: Arc<ClientRegistry>,
     upload_registry: Arc<UploadRegistry>,
-    password_hash: Arc<RwLock<String>>,
+    auth_store: Arc<auth::AuthStore>,
     data_dir: Arc<String>,
     max_file_size_mb: u64,
     mirror_tx: mirror::MirrorTx,
@@ -362,7 +543,7 @@ where
         db,
         registry,
         upload_registry,
-        password_hash,
+        auth_store,
         data_dir,
         max_file_size_mb,
         mirror_tx,
@@ -415,7 +596,10 @@ mod sync_tests {
         let upload_registry = Arc::new(UploadRegistry::new(&data_dir));
         // pw_lock holds the Argon2id hash (what the server stores and verifies against).
         // password_hash in the Node is the SHA-256 hex (what mirrors send during auth).
-        let pw_lock: Arc<RwLock<String>> = Arc::new(RwLock::new(hash_password("secret")));
+        // With a SCRAM verifier, so the mirror links in these tests authenticate via SCRAM.
+        let (argon2, scram) = config::hash_password_with_scram("secret");
+        let pw_lock: Arc<auth::AuthStore> =
+            Arc::new(auth::AuthStore::new(argon2, Some(&scram), false, None));
         let password_hash = config::sha256_hex("secret");
         let mirror_tx = mirror::new_channel();
         let mirror_connected = Arc::new(AtomicUsize::new(0));
@@ -471,7 +655,7 @@ mod sync_tests {
 
         let web = Arc::new(web::WebState {
             db: Arc::clone(&db),
-            password_hash: pw_lock,
+            auth: pw_lock,
             config_path: base.join("conf.toml").to_string_lossy().to_string(),
             data_dir: Arc::clone(&data_dir),
             registry,
@@ -480,6 +664,9 @@ mod sync_tests {
             mirror_configured: false,
             tls_fingerprint: None,
             rate_limiter,
+            secure_cookies: false,
+            hsts: false,
+            share_token_hash: std::sync::RwLock::new(None),
         });
 
         Node {
